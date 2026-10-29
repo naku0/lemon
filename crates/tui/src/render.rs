@@ -122,6 +122,13 @@ pub(super) fn draw(
         Block::default().style(Style::default().fg(p.text).bg(p.background)),
         area,
     );
+    if v.page == 7 && v.experiment.is_some() {
+        experiment_screen(f, area, v, status);
+        if v.overlay.is_some() {
+            overlay(f, v, status, config, &p);
+        }
+        return;
+    }
     if area.width < 52 || area.height < 14 {
         f.render_widget(
             Paragraph::new("LEMON\nTerminal too small. Resize to at least 52 x 14 (recommended 120 x 35).\nQ: exit | recording continues")
@@ -1043,6 +1050,146 @@ fn experiment_view(f: &mut Frame, area: Rect, v: &View) {
     );
     para(f, area, "Experiment", text, v);
 }
+fn experiment_screen(f: &mut Frame, area: Rect, v: &View, status: &RuntimeStatus) {
+    use experiment::Status;
+    let ui = v
+        .experiment
+        .as_ref()
+        .expect("experiment screen requires engine");
+    let snapshot = ui.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+    let parts = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Min(3),
+        Constraint::Length(5),
+    ])
+    .split(area);
+    let channels = v
+        .latest
+        .as_ref()
+        .map(|b| {
+            b.raw_channels
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| "ожидание потока".into());
+    let header = format!(
+        "{}\nПодход {} / {} • Осталось {:.1} с\nКаналы: {} • Запись: {}",
+        snapshot.display_name,
+        snapshot.trial_number.map_or("—".into(), |n| n.to_string()),
+        snapshot.total_trials,
+        snapshot.phase_remaining_ns as f64 / 1e9,
+        channels,
+        if status.recording_active {
+            "идёт"
+        } else {
+            "не активна"
+        }
+    );
+    para(
+        f,
+        parts[0],
+        "Шаг 4 из 4 · Проведение эксперимента",
+        header,
+        v,
+    );
+    let (phase, instruction) = match snapshot.status {
+        Status::Ready => (
+            "Готово",
+            "Нажмите Enter, чтобы начать эксперимент.".to_string(),
+        ),
+        Status::Preparation => (
+            "Подготовка",
+            "Устройтесь удобно. Эксперимент скоро начнётся.".into(),
+        ),
+        Status::Baseline => ("Фон", "●\n\nСмотрите на точку и расслабьтесь".into()),
+        Status::Cue => (
+            "Следующее задание",
+            format!(
+                "Приготовьтесь\n\n{}",
+                snapshot.label.as_deref().unwrap_or("")
+            ),
+        ),
+        Status::Task => ("Задание", snapshot.label.clone().unwrap_or_default()),
+        Status::Rest => (
+            "Отдых",
+            "Расслабьтесь\n\nОжидайте следующего подхода".into(),
+        ),
+        Status::Paused => (
+            "Пауза",
+            "Таймер приостановлен. Запись продолжается.\n[Space] Продолжить".into(),
+        ),
+        Status::Completed => (
+            "Завершено",
+            "Задание завершено. Запись сохраняется автоматически.".into(),
+        ),
+        Status::Cancelled => (
+            "Остановлено",
+            "Эксперимент отменён. Уже записанные данные сохранены.".into(),
+        ),
+        Status::Failed => (
+            "Ошибка",
+            "Проверьте сообщение об ошибке. Уже записанные данные сохранены.".into(),
+        ),
+    };
+    let instruction = if parts[1].height < 8 {
+        instruction.replace("\n\n", "\n")
+    } else {
+        format!("\n{instruction}")
+    };
+    f.render_widget(
+        Paragraph::new(instruction)
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: false })
+            .style(
+                Style::default()
+                    .fg(v.settings.appearance.palette().text)
+                    .bold(),
+            )
+            .block(panel(phase, v)),
+        parts[1],
+    );
+    let channel_warning = v.latest.as_ref().and_then(|block| {
+        block
+            .raw_channels
+            .iter()
+            .enumerate()
+            .find_map(|(index, channel)| {
+                if block.sample_metadata.get(index).is_some_and(|samples| {
+                    samples
+                        .iter()
+                        .any(|s| s.flags.contains(&SignalFlag::Saturation))
+                }) {
+                    Some(format!("Канал {}: превышен ожидаемый диапазон", channel.id))
+                } else if channel.samples.len() >= 16
+                    && channel
+                        .samples
+                        .first()
+                        .is_some_and(|first| channel.samples.iter().all(|s| s.value == first.value))
+                {
+                    Some(format!(
+                        "Канал {}: постоянный уровень в текущем блоке",
+                        channel.id
+                    ))
+                } else {
+                    None
+                }
+            })
+    });
+    let technical = if let Some(error) = &status.fatal_error {
+        format!("Ошибка: {error}")
+    } else if let Some(warning) = channel_warning {
+        warning
+    } else if status.lost_samples > 0 {
+        format!("Есть пропуски данных: {}", status.lost_samples)
+    } else if status.received_samples == 0 {
+        "Ожидание данных".into()
+    } else {
+        "Поток поступает; пропусков не обнаружено".into()
+    };
+    para(f,parts[2],"Техническое состояние",format!("{technical}\n[Space] Пауза / продолжить   [Esc] Безопасно остановить   [D] Диагностика сигнала"),v);
+}
 fn overlay(f: &mut Frame, v: &View, status: &RuntimeStatus, c: &Config, p: &Palette) {
     let Some(overlay) = &v.overlay else {
         return;
@@ -1066,7 +1213,7 @@ fn overlay(f: &mut Frame, v: &View, status: &RuntimeStatus, c: &Config, p: &Pale
         Overlay::PluginDetails => ("Plugin details",v.plugins.get(v.plugin_selection).map(|plugin|format!("Name: {}\nID: {}\nVersion: {}\nAPI: {}\nState: {}\nPath: {}\nLast check: {}\nReason: {}\n\nNo plugin code was loaded or run.",plugin.manifest.as_ref().map_or(plugin.id.as_str(),|m|m.display_name.as_str()),plugin.id,plugin.manifest.as_ref().map_or("?",|m|m.version.as_str()),plugin.manifest.as_ref().map_or("?".into(),|m|m.api_version.to_string()),plugin.state,plugin.path.display(),plugins::checked_at_text(plugin.checked_at),plugin.reason.as_deref().unwrap_or("—"))).unwrap_or_else(||"No plugin selected".into())),
         Overlay::Help=>("LEMON Help",format!("Lightweight EEG Monitoring Of Neuroactivity\n\nTab / 1-8: screen | R: record | M: marker | Space: pause display | Q: quit\nSettings: Up/Down select; Enter edit; Left/Right change; S save; R reset group; Ctrl+R reset all.\nPlugins: A add; Space enable/disable; X remove from registry; R refresh.\nExperiment: Enter start; Space pause/resume timer; Esc cancel with confirmation.\nCurrent screen: {}\nWaveform: G Line/Points/Envelope; V raw/filtered/both; C channel; A scale; +/- seconds.\nBands: P absolute/relative/baseline; C channel. Recording: Up/Down, Enter edit.\nSources: D disconnect.\n\nRaw: original samples. Filtered: causal high-pass, low-pass and optional notch.\nTheta, Alpha/Mu and Beta are frequency-component power estimates.\nAlpha and Mu overlap (usually 8-13 Hz); electrode placement and experimental context distinguish them. 8-13 Hz alone is NOT MuERD.\n\nGood / Acceptable / Poor / Disconnected / Unknown: heuristic quality; not a validated clinical metric.\nPause affects display only. Raw recording continues. Gaps and absent baseline are never zeros.\nThis application is NOT a medical device. Serial clocks are reconstructed from the nominal rate; hardware timing is not verified.\n\nEsc closes Help; it does not exit LEMON.",["Sources","Waveform","Spectrum","Bands","Recording","Settings","Plugins","Experiment"][v.page])),
         Overlay::Quit=>("Confirm exit",if status.recording_active || v.record_requested{"Запись активна. Остановить запись и выйти?\n[Y] Да  [N] Вернуться\n\nQueued samples will be flushed before exit.".into()}else{"Exit LEMON?\n[Y] Yes  [N] Return".into()}),
-        Overlay::ExperimentCancel=>("Cancel experiment","Cancel the protocol? EEG recorded so far and all markers will be kept.\n[Y] Cancel  [N] Continue".into()),
+        Overlay::ExperimentCancel=>("Безопасная остановка","Остановить текущее задание? Уже записанный EEG и все маркеры сохранятся.\n[Y] Остановить   [N/Esc] Продолжить".into()),
         Overlay::Reset=>("Reset all settings","Reset every preference to defaults?\n[Y] Reset  [N] Return\nThis does not change experiment/DSP configuration. Save with S to persist.".into()),
         Overlay::Summary(s)=>("Recording complete",format!("{}\n\nEnter / Esc: close",summary(s))),
         Overlay::Edit(target,text)=>("Edit",format!("{}\n\n{}\n\nEnter: apply | Esc: cancel\n{}",match target{EditTarget::Setting(field)=>field.name(),EditTarget::Session(_)=>"Session field (next recording)",EditTarget::Marker=>"Marker",EditTarget::PluginPath=>"Absolute or relative plugin directory"},text,v.message)),
@@ -1128,6 +1275,64 @@ mod tests {
             brightness(p.filtered, p.background, 0.7),
             Color::Indexed(_)
         ));
+    }
+    #[test]
+    fn experiment_phase_is_legible_without_diagnostic_panels() {
+        let config = Config::default();
+        let (commands, _receiver) = std::sync::mpsc::sync_channel(4);
+        let snapshot = Arc::new(std::sync::Mutex::new(experiment::Snapshot {
+            protocol_id: "test".into(),
+            display_name: "Тестовый эксперимент".into(),
+            status: experiment::Status::Baseline,
+            trial_number: Some(2),
+            total_trials: 15,
+            condition: Some("imagined-right-hand-squeeze".into()),
+            label: Some("Представляйте сжатие правой руки".into()),
+            phase_remaining_ns: 2_000_000_000,
+        }));
+        let mut v = View::new(
+            &config,
+            UiOptions {
+                settings: Settings::default(),
+                settings_path: "unused".into(),
+                interrupt: Arc::new(AtomicBool::new(false)),
+                data_directory_locked: true,
+                experiment_directory: config.recording_dir.clone(),
+                experiment_session_name: config.session.name.clone(),
+                plugin_registry_path: "unused-plugins.json".into(),
+                experiment: Some(crate::ExperimentUi {
+                    managed_session: true,
+                    snapshot: snapshot.clone(),
+                    commands,
+                }),
+            },
+        );
+        assert_eq!(v.page, 7);
+        for theme in [Theme::Dark, Theme::Light] {
+            v.settings.appearance.theme = theme;
+            for (width, height) in [(120, 35), (80, 24), (52, 14)] {
+                let mut terminal =
+                    Terminal::new(TestBackend::new(width, height)).expect("terminal");
+                terminal
+                    .draw(|f| draw(f, &config, &[], &v, &RuntimeStatus::default(), 0))
+                    .expect("render");
+                let text = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>();
+                assert!(
+                    text.contains("Смотрите на точку"),
+                    "{width}x{height}: {text}"
+                );
+                assert!(text.contains("2 / 15"));
+                assert!(text.contains("2.0"));
+                assert!(!text.contains("Spectrum"));
+                assert!(!text.contains("Bands"));
+            }
+        }
     }
     #[test]
     fn settings_selected_fields_visible_in_wide_and_compact_layouts() {

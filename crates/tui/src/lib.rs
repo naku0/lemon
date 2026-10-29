@@ -1,4 +1,5 @@
 //! Presentation, bounded result histories and keyboard. No signal processing here.
+pub mod experiment_library;
 pub mod history;
 mod render;
 pub mod settings;
@@ -38,6 +39,7 @@ pub struct UiOptions {
 }
 #[derive(Clone)]
 pub struct ExperimentUi {
+    pub managed_session: bool,
     pub snapshot: Arc<Mutex<experiment::Snapshot>>,
     pub commands: SyncSender<experiment::Control>,
 }
@@ -115,7 +117,11 @@ impl View {
             })
             .count();
         Self {
-            page: options.settings.general.start_tab,
+            page: if options.experiment.is_some() {
+                7
+            } else {
+                options.settings.general.start_tab
+            },
             paused: false,
             settings: options.settings,
             settings_path: options.settings_path,
@@ -609,12 +615,15 @@ impl View {
         config: &Config,
     ) -> bool {
         match key.code {
+            KeyCode::Char('d' | 'D') if self.experiment.is_some() => {
+                self.page = if self.page == 7 { 1 } else { 7 }
+            }
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => return self.request_quit(status),
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
             KeyCode::Tab => self.page = (self.page + 1) % 8,
             KeyCode::BackTab => self.page = (self.page + 7) % 8,
             KeyCode::Char(c @ '1'..='8') => self.page = c as usize - '1' as usize,
-            KeyCode::Char('r' | 'R') => self.recording(tx, status),
+            KeyCode::Char('r' | 'R') if self.experiment.is_none() => self.recording(tx, status),
             KeyCode::Char('m' | 'M') => {
                 if status.recording_active {
                     self.overlay = Some(Overlay::Edit(EditTarget::Marker, String::new()));
@@ -735,8 +744,23 @@ pub fn run(
         Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
     let interrupt = options.interrupt.clone();
     let mut view = View::new(config, options);
+    let managed_session = view
+        .experiment
+        .as_ref()
+        .is_some_and(|ui| ui.managed_session);
     let mut redraw = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if view.experiment.as_ref().is_some_and(|ui| {
+            ui.managed_session
+                && matches!(
+                    ui.snapshot.lock().unwrap_or_else(|p| p.into_inner()).status,
+                    experiment::Status::Completed
+                        | experiment::Status::Cancelled
+                        | experiment::Status::Failed
+                )
+        }) {
+            break;
+        }
         for _ in 0..128 {
             match subscription.receiver.try_recv() {
                 Ok(b) => view.accept(b),
@@ -749,7 +773,9 @@ pub fn run(
             .clone();
         view.notice_status(&snapshot);
         if interrupt.swap(false, Ordering::Relaxed) && view.request_quit(&snapshot) {
-            stop.store(true, Ordering::Relaxed);
+            if !managed_session {
+                stop.store(true, Ordering::Relaxed);
+            }
             break;
         }
         if redraw.elapsed() >= Duration::from_secs_f64(1. / view.settings.general.fps as f64) {
@@ -770,7 +796,9 @@ pub fn run(
         if event::poll(Duration::from_millis(10)).map_err(|e| e.to_string())? {
             if let TerminalEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
                 if view.key(key, &snapshot, &commands, config) {
-                    stop.store(true, Ordering::Relaxed);
+                    if !managed_session {
+                        stop.store(true, Ordering::Relaxed);
+                    }
                     break;
                 }
             }

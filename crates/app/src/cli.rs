@@ -48,7 +48,12 @@ pub struct Cli {
 }
 #[derive(Debug, Subcommand)]
 pub enum Action {
-    /// Запустить live, demo, replay, анализ, study, эксперимент, плагин или отчёт
+    #[command(hide = true)]
+    Interactive {
+        #[arg(long)]
+        protocols_dir: Option<PathBuf>,
+    },
+    /// Открыть LEMON или запустить live, replay, анализ, эксперимент, плагин и отчёт
     Run {
         #[command(subcommand)]
         command: RunAction,
@@ -192,6 +197,12 @@ pub enum Action {
 /// Рабочие режимы LEMON.
 #[derive(Debug, Subcommand)]
 pub enum RunAction {
+    /// Пошаговый мастер новой EEG-сессии (также: lemon run)
+    #[command(hide = true)]
+    Interactive {
+        #[arg(long)]
+        protocols_dir: Option<PathBuf>,
+    },
     /// Принимать EEG из последовательного порта
     Live {
         /// Один порт с 1/2 каналами или два порта по одному каналу
@@ -332,6 +343,7 @@ impl Cli {
             }
         };
         self.command = Some(match command {
+            RunAction::Interactive { protocols_dir } => Action::Interactive { protocols_dir },
             RunAction::Demo => Action::Demo,
             RunAction::Live {
                 port,

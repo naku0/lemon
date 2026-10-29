@@ -621,6 +621,8 @@ impl Config {
 
 #[derive(Debug)]
 pub enum Command {
+    /// Acknowledge persistence of all preceding recording commands.
+    FlushRecording(std::sync::mpsc::SyncSender<Result<()>>),
     ToggleRecording,
     StartRecording(RecordingRequest),
     Marker(String),

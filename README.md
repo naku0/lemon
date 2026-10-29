@@ -30,7 +30,7 @@ LEMON — локальное приложение для записи, прос�
 | Подготовить фон и упражнения Лаб‑2 | `lemon run study --help` | [Offline study](docs/studies.md) |
 | Создать Jupyter Notebook | `lemon run report create INPUT` | [Отчёты](docs/reports.md) |
 | Запустить аналитический плагин | `lemon plugins list` | [Плагины](docs/plugins.md) |
-| Записать эксперимент с фазами | `lemon run experiment --help` | [Эксперименты](docs/experiments.md) |
+| Выбрать задания и записать сессию | `lemon run` | [Пошаговый мастер сессии](docs/experiments.md) |
 | Исправить ошибку запуска | — | [Частые проблемы](docs/troubleshooting.md) |
 
 Основные группы команд:

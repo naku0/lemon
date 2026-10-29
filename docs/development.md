@@ -191,6 +191,12 @@ cargo test --locked -p study
 
 Experiment engine тестируется синтетически в crate `experiment`. Ускоренный end-to-end сценарий не требует оборудования:
 
+`python3 scripts/experiment_ui_smoke.py` после `cargo build --locked` проходит
+через главный экран и четыре шага мастера: программу из двух заданий, сохранение,
+готовность оборудования и проведение эксперимента в виртуальном терминале.
+Проверяет `session.json`, отдельные Raw/events/metadata/sidecar и сохранение
+публичной схемы experiment v1. Пользовательские записи не используются.
+
 ```bash
 cargo run --locked -p app -- run experiment \
   --protocol examples/motor-imagery-demo.json \

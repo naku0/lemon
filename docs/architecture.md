@@ -46,4 +46,12 @@ CLI остаётся тонким адаптером `RunAction::Study`.
 
 `experiment` — глубокий модуль над временной шкалой записи. Он валидирует protocol, детерминированно формирует resolved plan и превращает команды start/pause/resume/cancel и текущий source timestamp в structured events. `app` адаптирует эти события к существующему `events.csv`; EEG source и DSP продолжают работать непрерывно.
 
+`experiment::library` обнаруживает протоколы и владеет очередью, статусами заданий,
+проверкой итогового sidecar, переносом каталога записи и атомарным session manifest.
+`app` передаёт ему единый `ExecutionOutcome` и не редактирует `SessionItem` напрямую.
+`experiment::semantic` нормализует v2 в совместимый trial plan.
+`tui::experiment_library` отвечает за библиотеку и браузер папок;
+`app::interactive` координирует preflight, отдельные runtime/записи и переходы
+между экспериментами. Основной экран задания отделён от диагностических графиков.
+
 Общий `processing::windows` формирует принятие и исключение кандидатов для `analysis` и Mu-плагина. Буфер ограничен одним окном; незавершённый хвост выдаётся один раз. Сброс непрерывности очищает опорное Raw, а сброс после Outlier/Saturation сохраняет его. Новая семантика отмечена DSP v3 / windowing v1 без изменения файлового формата AnalysisBundle v2.

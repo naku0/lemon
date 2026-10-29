@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "id": "motor-imagery-right-wrist-v1",
+  "name": "Воображение движения правой кистью",
+  "description": "Представляйте движение, не выполняя его физически.",
+  "presentation_profile": "motor-imagery",
+  "preparation_seconds": 5,
+  "randomization": {
+    "mode": "fixed"
+  },
+  "trials": [
+    {
+      "condition": "imagined-right-wrist-move",
+      "task": {
+        "kind": "motor-imagery",
+        "effector": "right-wrist",
+        "action": "move"
+      },
+      "repetitions": 15,
+      "baseline_seconds": 4,
+      "cue_seconds": 1,
+      "task_seconds": 4,
+      "rest_seconds": 5
+    }
+  ]
+}

@@ -10,6 +10,8 @@ use std::{
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub mod library;
+mod semantic;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +73,7 @@ impl Protocol {
         if bytes.len() > 1_048_576 {
             return Err("experiment/protocol: file exceeds 1 MiB".into());
         }
-        let protocol: Self = serde_json::from_slice(&bytes)
+        let protocol = semantic::decode(&bytes)
             .map_err(|e| format!("experiment/protocol {}: {e}", path.display()))?;
         protocol.validate()?;
         Ok((protocol, format!("sha256:{:x}", Sha256::digest(bytes))))
@@ -452,6 +454,29 @@ impl Engine {
         Ok(event)
     }
 
+    pub fn fail(&mut self, now_ns: u64, reason: &str) -> Result<Event> {
+        if matches!(
+            self.snapshot.status,
+            Status::Completed | Status::Cancelled | Status::Failed
+        ) {
+            return Err("experiment: already finished".into());
+        }
+        self.snapshot.status = Status::Failed;
+        self.snapshot.phase_remaining_ns = 0;
+        self.deadline_ns = None;
+        self.paused_at_ns = None;
+        self.paused_phase = None;
+        let mut event = self.event(now_ns, "ExperimentFailed", None);
+        event.text = serde_json::to_string(&serde_json::json!({
+            "protocol_id": self.protocol.id,
+            "trial_number": self.snapshot.trial_number,
+            "condition": self.snapshot.condition,
+            "reason": reason,
+        }))
+        .unwrap_or_else(|_| "{}".into());
+        Ok(event)
+    }
+
     fn current(&self) -> &ResolvedTrial {
         &self.plan[self.trial_index]
     }
@@ -517,6 +542,8 @@ pub struct ExperimentSidecar {
     pub ended_at_timestamp_ns: Option<u64>,
     pub status: String,
     pub cancellation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     pub marker_timestamp_basis: String,
     pub events: Vec<Event>,
 }
@@ -534,6 +561,7 @@ impl ExperimentSidecar {
             ended_at_timestamp_ns: None,
             status: "running".into(),
             cancellation_reason: None,
+            failure_reason: None,
             marker_timestamp_basis: "last_observed_sample".into(),
             events: Vec::new(),
         }
@@ -550,6 +578,67 @@ impl ExperimentSidecar {
             .map_err(|e| format!("experiment/sidecar: {e}"))?;
         fs::rename(&temp, &path).map_err(|e| format!("experiment/sidecar: {e}"))?;
         Ok(path)
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        let bytes =
+            fs::read(path).map_err(|e| format!("experiment/sidecar {}: {e}", path.display()))?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(format!(
+                "experiment/sidecar {}: file exceeds 4 MiB",
+                path.display()
+            ));
+        }
+        let sidecar: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("experiment/sidecar {}: invalid JSON: {e}", path.display()))?;
+        sidecar.validate()?;
+        Ok(sidecar)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(format!(
+                "experiment/sidecar: unsupported schema_version {}",
+                self.schema_version
+            ));
+        }
+        if !valid_id(&self.protocol.id) || self.protocol.source_file_hash.trim().is_empty() {
+            return Err("experiment/sidecar: invalid protocol identity or hash".into());
+        }
+        if !matches!(
+            self.status.as_str(),
+            "running" | "completed" | "cancelled" | "failed"
+        ) {
+            return Err(format!(
+                "experiment/sidecar: unsupported status {}",
+                self.status
+            ));
+        }
+        if self.status != "running" && self.ended_at_timestamp_ns.is_none() {
+            return Err("experiment/sidecar: finished status requires ended timestamp".into());
+        }
+        if self.status == "failed"
+            && self
+                .failure_reason
+                .as_deref()
+                .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return Err("experiment/sidecar: failed status requires failure reason".into());
+        }
+        if !matches!(
+            self.marker_timestamp_basis.as_str(),
+            "source_timeline" | "last_observed_sample"
+        ) {
+            return Err("experiment/sidecar: unsupported marker timestamp basis".into());
+        }
+        if self
+            .events
+            .windows(2)
+            .any(|pair| pair[0].timestamp_ns > pair[1].timestamp_ns)
+        {
+            return Err("experiment/sidecar: event timestamps are not monotonic".into());
+        }
+        Ok(())
     }
 }
 

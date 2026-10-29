@@ -217,6 +217,15 @@ impl Worker {
     }
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::FlushRecording(reply) => {
+                let result = self
+                    .writer
+                    .as_mut()
+                    .ok_or_else(|| "Recording is not active".to_string())
+                    .and_then(|writer| writer.flush());
+                let _ = reply.send(result.clone());
+                result?;
+            }
             Command::StartRecording(request) => {
                 if self.writer.is_some() {
                     return self.event(
