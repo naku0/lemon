@@ -99,14 +99,14 @@ fn known_tones_have_complete_frames_and_streaming_block_invariance() {
         },
     )
     .expect("analysis");
-    assert!(rows(&r1.directory, "spectrum.csv") > 500);
+    assert!(rows(r1.directory(), "spectrum.csv") > 500);
     assert_eq!(
-        rows(&r1.directory, "spectrum.csv"),
-        rows(&r2.directory, "spectrum.csv")
+        rows(r1.directory(), "spectrum.csv"),
+        rows(r2.directory(), "spectrum.csv")
     );
     assert_eq!(
-        rows(&r1.directory, "band-power.csv"),
-        rows(&r2.directory, "band-power.csv")
+        rows(r1.directory(), "band-power.csv"),
+        rows(r2.directory(), "band-power.csv")
     );
     for file in [
         "spectrum.csv",
@@ -115,17 +115,17 @@ fn known_tones_have_complete_frames_and_streaming_block_invariance() {
         "summary.json",
     ] {
         assert_eq!(
-            fs::read(r1.directory.join(file)).expect("first"),
-            fs::read(r2.directory.join(file)).expect("second"),
+            fs::read(r1.directory().join(file)).expect("first"),
+            fs::read(r2.directory().join(file)).expect("second"),
             "block invariance: {file}"
         );
     }
-    assert_eq!(r1.summary.lost_sample_count, 0);
+    assert_eq!(r1.summary().lost_sample_count, 0);
     assert_eq!(
-        rows(&r1.directory, "spectrum.csv"),
+        rows(r1.directory(), "spectrum.csv"),
         (1 + (1024 - 64) / 16) * 33
     );
-    let s = fs::read_to_string(r1.directory.join("summary.json")).expect("summary");
+    let s = fs::read_to_string(r1.directory().join("summary.json")).expect("summary");
     assert!(s.contains("dominant_peak_frequency_hz"));
     let summary: serde_json::Value = serde_json::from_str(&s).expect("json");
     let peak = summary["channels"]["ch1"]["dominant_peak_frequency_hz"]
@@ -155,17 +155,17 @@ fn bundle_has_all_files_and_neutral_summary() {
         "quality-events.csv",
         "excluded-windows.csv",
     ] {
-        assert!(b.directory.join(name).is_file(), "{name}");
+        assert!(b.directory().join(name).is_file(), "{name}");
     }
     let manifest: serde_json::Value = serde_json::from_reader(
-        fs::File::open(b.directory.join("manifest.json")).expect("manifest"),
+        fs::File::open(b.directory().join("manifest.json")).expect("manifest"),
     )
     .expect("manifest JSON");
     assert_eq!(manifest["analysis_format_version"], 2);
     assert_eq!(manifest["dsp_algorithm_version"], 3);
     assert_eq!(manifest["windowing_algorithm_version"], 1);
     assert_eq!(manifest["processing_mode"], "causal_live_compatible");
-    let md = fs::read_to_string(b.directory.join("summary.md"))
+    let md = fs::read_to_string(b.directory().join("summary.md"))
         .expect("md")
         .to_lowercase();
     for forbidden in [
@@ -207,12 +207,12 @@ fn experiment_sidecar_is_preserved_for_future_plugins() {
     )
     .expect("analysis");
     let copied: serde_json::Value = serde_json::from_slice(
-        &fs::read(bundle.directory.join("experiment.json")).expect("copied sidecar"),
+        &fs::read(bundle.directory().join("experiment.json")).expect("copied sidecar"),
     )
     .expect("copied JSON");
     assert_eq!(copied, sidecar);
     let manifest: serde_json::Value = serde_json::from_slice(
-        &fs::read(bundle.directory.join("manifest.json")).expect("manifest"),
+        &fs::read(bundle.directory().join("manifest.json")).expect("manifest"),
     )
     .expect("manifest JSON");
     assert!(manifest["output_files"]
@@ -235,17 +235,18 @@ fn warmup_is_machine_readable_in_processed_and_excluded_windows() {
         },
     )
     .expect("analysis");
-    let processed = fs::read_to_string(bundle.directory.join("processed.csv")).expect("processed");
+    let processed =
+        fs::read_to_string(bundle.directory().join("processed.csv")).expect("processed");
     assert!(processed.lines().next().is_some_and(|header| {
         header.contains("segment_id")
             && header.contains("sample_valid")
             && header.contains("filter_warmup")
     }));
     let excluded =
-        fs::read_to_string(bundle.directory.join("excluded-windows.csv")).expect("excluded");
+        fs::read_to_string(bundle.directory().join("excluded-windows.csv")).expect("excluded");
     assert!(excluded.contains("FilterWarmup"));
     assert!(bundle
-        .summary
+        .summary()
         .excluded_window_reasons
         .keys()
         .any(|reason| reason.contains("FilterWarmup")));
@@ -323,15 +324,15 @@ fn known_peaks_and_real_channel_names() {
         )
         .expect("analysis");
         assert!(
-            (b.summary.channels["ch1"]
+            (b.summary().channels["ch1"]
                 .dominant_peak_frequency_hz
                 .expect("peak")
                 - hz)
                 .abs()
                 <= 1.
         );
-        assert_eq!(b.summary.lost_sample_count, 0);
-        assert_eq!(b.summary.continuous_segment_count, 1);
+        assert_eq!(b.summary().lost_sample_count, 0);
+        assert_eq!(b.summary().continuous_segment_count, 1);
     }
 }
 
@@ -384,11 +385,11 @@ fn asynchronous_channels_keep_all_windows_and_gaps() {
         },
     )
     .expect("analyze");
-    assert_eq!(b.summary.sample_count_by_channel["C3"], 255);
-    assert_eq!(b.summary.missing_count_by_channel["C3"], 1);
-    assert_eq!(b.summary.lost_sample_count, 1);
+    assert_eq!(b.summary().sample_count_by_channel["C3"], 255);
+    assert_eq!(b.summary().missing_count_by_channel["C3"], 1);
+    assert_eq!(b.summary().lost_sample_count, 1);
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for row in csv::Reader::from_path(b.directory.join("spectrum.csv"))
+    for row in csv::Reader::from_path(b.directory().join("spectrum.csv"))
         .expect("csv")
         .records()
     {
@@ -443,8 +444,8 @@ fn notch_and_band_ranking_use_existing_dsp_outputs() {
         },
     )
     .expect("on");
-    let a = &off.summary.channels["ch1"];
-    let b = &on.summary.channels["ch1"];
+    let a = &off.summary().channels["ch1"];
+    let b = &on.summary().channels["ch1"];
     assert!(
         b.mains_power_after < a.mains_power_after * 0.15,
         "notch off={} on={}",
@@ -552,7 +553,7 @@ fn short_warmup_and_unfinished_tail_are_not_silently_dropped() {
     )
     .expect("analysis");
     let mut excluded =
-        csv::Reader::from_path(bundle.directory.join("excluded-windows.csv")).expect("csv");
+        csv::Reader::from_path(bundle.directory().join("excluded-windows.csv")).expect("csv");
     let exclusions = excluded
         .records()
         .map(|row| row.expect("row"))
@@ -567,7 +568,8 @@ fn short_warmup_and_unfinished_tail_are_not_silently_dropped() {
         .iter()
         .map(|row| row[2].parse::<u64>().expect("index"))
         .collect::<Vec<_>>();
-    let mut spectrum = csv::Reader::from_path(bundle.directory.join("spectrum.csv")).expect("csv");
+    let mut spectrum =
+        csv::Reader::from_path(bundle.directory().join("spectrum.csv")).expect("csv");
     let mut valid = std::collections::BTreeSet::new();
     for row in spectrum.records() {
         valid.insert(row.expect("row")[0].parse::<u64>().expect("index"));
@@ -576,7 +578,7 @@ fn short_warmup_and_unfinished_tail_are_not_silently_dropped() {
     indices.sort_unstable();
     assert_eq!(indices, (0..indices.len() as u64).collect::<Vec<_>>());
     assert_eq!(
-        bundle.summary.excluded_spectral_window_count_by_channel["ch1"],
+        bundle.summary().excluded_spectral_window_count_by_channel["ch1"],
         2
     );
 }
@@ -593,11 +595,11 @@ fn v2_cannot_silently_default_missing_eligibility_columns() {
         },
     )
     .expect("analysis");
-    analysis::AnalysisBundle::open(&bundle.directory).expect("valid v2");
-    let path = bundle.directory.join("processed.csv");
+    analysis::AnalysisBundle::open(bundle.directory()).expect("valid v2");
+    let path = bundle.directory().join("processed.csv");
     let original = fs::read_to_string(&path).expect("csv");
     fs::write(&path, original.replacen("sample_valid", "unrecognized", 1)).expect("write");
     let error =
-        analysis::AnalysisBundle::open(&bundle.directory).expect_err("v2 eligibility required");
+        analysis::AnalysisBundle::open(bundle.directory()).expect_err("v2 eligibility required");
     assert!(error.contains("sample_valid"));
 }

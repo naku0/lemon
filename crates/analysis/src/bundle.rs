@@ -5,11 +5,20 @@ use crate::AnalysisError;
 
 #[derive(Debug, Clone)]
 pub struct AnalysisBundle {
-    pub directory: PathBuf,
-    pub summary: Summary,
+    directory: PathBuf,
+    summary: Summary,
 }
 
 impl AnalysisBundle {
+    pub(crate) fn new(directory: PathBuf, summary: Summary) -> Self {
+        Self { directory, summary }
+    }
+    pub fn directory(&self) -> &std::path::Path {
+        &self.directory
+    }
+    pub fn summary(&self) -> &Summary {
+        &self.summary
+    }
     /// Open and validate the public AnalysisBundle contract without running DSP.
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self, AnalysisError> {
         let directory = directory.into();

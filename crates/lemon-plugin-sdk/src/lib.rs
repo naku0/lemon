@@ -110,7 +110,7 @@ impl Bundle {
         Ok(Self {
             directory: canonical,
             manifest,
-            summary: base.summary,
+            summary: base.summary().clone(),
         })
     }
     pub fn directory(&self) -> &Path {

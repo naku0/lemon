@@ -255,7 +255,7 @@ fn run() -> Result<()> {
                         import: options.options(),
                     },
                 )?;
-                println!("Analysis bundle: {}", bundle.directory.display());
+                println!("Analysis bundle: {}", bundle.directory().display());
                 return Ok(());
             }
             Some(Action::Report {

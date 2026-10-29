@@ -221,7 +221,7 @@ pub fn run(request: StudyRequest) -> Result<StudyResult, String> {
             },
         )
         .map_err(|error| format!("study/analyze {:?}: {error}", source.label))?;
-        let provenance = read_analysis_provenance(&bundle.directory)?;
+        let provenance = read_analysis_provenance(bundle.directory())?;
         let actual_hash = hash_json(&provenance.processing_config)?;
         if actual_hash != dsp_config_hash {
             return Err(format!(

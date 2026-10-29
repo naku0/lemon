@@ -100,11 +100,11 @@ fn basename(value: &str) -> String {
 }
 fn report_information(analysis: &AnalysisBundle, created_at: &str) -> Result<String, ReportError> {
     let manifest: Value = serde_json::from_reader(
-        fs::File::open(analysis.directory.join("manifest.json")).map_err(|e| e.to_string())?,
+        fs::File::open(analysis.directory().join("manifest.json")).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let summary: Value = serde_json::from_reader(
-        fs::File::open(analysis.directory.join("summary.json")).map_err(|e| e.to_string())?,
+        fs::File::open(analysis.directory().join("summary.json")).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let source = manifest["source_path"]
@@ -375,7 +375,7 @@ fn write_manifest(
                 settings["analysis_path"].as_str().unwrap_or("analysis")
             )
         },
-        analysis_hash: hash_manifest(&analysis.directory)?,
+        analysis_hash: hash_manifest(analysis.directory())?,
         execution_mode: mode.into(),
         execution_status: status.into(),
         python_executable: python.map(|x| x.display().to_string()),
@@ -398,7 +398,7 @@ fn report_dir(analysis: &AnalysisBundle, requested: Option<&Path>) -> PathBuf {
         PathBuf::from(format!(
             "report-{}",
             analysis
-                .directory
+                .directory()
                 .file_name()
                 .and_then(|x| x.to_str())
                 .unwrap_or("analysis")
@@ -421,7 +421,7 @@ pub fn render_notebook(
     analysis: &AnalysisBundle,
     options: ReportOptions,
 ) -> Result<ReportArtifacts, ReportError> {
-    AnalysisBundle::open(&analysis.directory)?;
+    AnalysisBundle::open(analysis.directory())?;
     if options.portable && options.colab {
         return Err("report: --portable conflicts with --colab".into());
     }
@@ -437,7 +437,7 @@ pub fn render_notebook(
         return Err("report/archive: archive exists; use --overwrite".into());
     }
     let input = analysis
-        .directory
+        .directory()
         .canonicalize()
         .map_err(|e| e.to_string())?;
     // Resolve the nearest existing ancestor before creating any directory.
@@ -552,7 +552,7 @@ pub fn render_notebook(
     let output = output.canonicalize().map_err(|e| e.to_string())?;
     // Local and portable reports always contain their complete AnalysisBundle.
     if !options.colab {
-        copy_analysis(&analysis.directory, &output.join("analysis"))?;
+        copy_analysis(analysis.directory(), &output.join("analysis"))?;
     }
     fs::write(
         output.join("report-data.json"),
@@ -569,7 +569,7 @@ pub fn render_notebook(
     let colab_metadata = if options.colab {
         Some(packaging::colab(
             &output,
-            &analysis.directory,
+            analysis.directory(),
             options.include_raw,
             options
                 .maximum_embedded_report_mb
