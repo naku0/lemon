@@ -53,10 +53,10 @@ impl Runtime {
         let subscription = broadcast.subscribe(64);
         let consumer = broadcast.subscribe(64);
         let consumer_count = Arc::new(AtomicU64::new(0));
-        let consumer_dropped = consumer.dropped.clone();
+        let consumer_dropped = consumer.dropped_handle();
         let count = consumer_count.clone();
         let audit = thread::spawn(move || {
-            while let Ok(block) = consumer.receiver.recv() {
+            while let Ok(block) = consumer.recv() {
                 let _sequence = block.sequence;
                 count.fetch_add(1, Ordering::Relaxed);
             }

@@ -103,7 +103,7 @@ fn preflight(
     let mut ranges = BTreeMap::<String, (f64, f64)>::new();
     loop {
         if let Some(sub) = &runtime.subscription {
-            while let Ok(block) = sub.receiver.try_recv() {
+            while let Ok(block) = sub.try_recv() {
                 first.get_or_insert_with(Instant::now);
                 count += block
                     .raw_channels

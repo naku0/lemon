@@ -175,8 +175,25 @@ struct Subscriber<T> {
     dropped: Arc<AtomicU64>,
 }
 pub struct Subscription<T> {
-    pub receiver: Receiver<Arc<T>>,
-    pub dropped: Arc<AtomicU64>,
+    receiver: Receiver<Arc<T>>,
+    dropped: Arc<AtomicU64>,
+}
+impl<T> Subscription<T> {
+    pub fn recv(&self) -> std::result::Result<Arc<T>, mpsc::RecvError> {
+        self.receiver.recv()
+    }
+    pub fn try_recv(&self) -> std::result::Result<Arc<T>, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+    pub fn try_iter(&self) -> mpsc::TryIter<'_, Arc<T>> {
+        self.receiver.try_iter()
+    }
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+    pub fn dropped_handle(&self) -> Arc<AtomicU64> {
+        self.dropped.clone()
+    }
 }
 /// Slow optional consumers drop new blocks, never stall acquisition or recording.
 /// Lossless raw recording belongs upstream of this fan-out.

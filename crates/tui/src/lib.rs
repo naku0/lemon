@@ -767,7 +767,7 @@ pub fn run(
             break;
         }
         for _ in 0..128 {
-            match subscription.receiver.try_recv() {
+            match subscription.try_recv() {
                 Ok(b) => view.accept(b),
                 Err(_) => break,
             }
@@ -792,7 +792,7 @@ pub fn run(
                         ports,
                         &view,
                         &snapshot,
-                        subscription.dropped.load(Ordering::Relaxed),
+                        subscription.dropped_count(),
                     )
                 })
                 .map_err(|e| e.to_string())?;

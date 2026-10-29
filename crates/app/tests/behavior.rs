@@ -125,10 +125,10 @@ fn rings_and_subscriptions_remain_bounded_without_stalling_other_consumers() {
     let fast = bus.subscribe(1);
     for i in 0..100 {
         bus.publish(i);
-        assert_eq!(*fast.receiver.recv().expect("consumer"), i);
+        assert_eq!(*fast.recv().expect("consumer"), i);
     }
-    assert_eq!(slow.dropped.load(Ordering::Relaxed), 98);
-    assert_eq!(slow.receiver.try_iter().count(), 2);
+    assert_eq!(slow.dropped_count(), 98);
+    assert_eq!(slow.try_iter().count(), 2);
 }
 #[test]
 fn detects_missing_sequences_and_does_not_interpolate_raw() {
@@ -348,8 +348,7 @@ fn raw_recording_and_second_consumer_are_independent_of_tui() {
                 .subscription
                 .as_ref()
                 .expect("ui subscription")
-                .dropped
-                .load(Ordering::Relaxed)
+                .dropped_count()
                 > 0
         );
         let status = runtime.shutdown().expect("shutdown");
@@ -462,7 +461,7 @@ fn external_consumer_attaches_without_changing_tui_or_processor() {
             .expect("runtime");
     wait_finished(&runtime);
     let status = runtime.shutdown().expect("shutdown");
-    let blocks: Vec<_> = external.receiver.try_iter().collect();
+    let blocks: Vec<_> = external.try_iter().collect();
     assert_eq!(blocks.len() as u64, status.processed_blocks);
     assert_eq!(blocks[99].sequence, 99);
 }
