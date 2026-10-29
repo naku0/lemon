@@ -41,7 +41,7 @@ impl Metadata {
     }
 }
 pub struct SessionWriter {
-    pub directory: PathBuf,
+    directory: PathBuf,
     raw: csv::Writer<File>,
     events: csv::Writer<File>,
     channels: usize,
@@ -49,6 +49,9 @@ pub struct SessionWriter {
     initialized: bool,
 }
 impl SessionWriter {
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
     pub fn create(parent: &Path, metadata: &Metadata) -> Result<Self> {
         fs::create_dir_all(parent).map_err(|e| format!("storage directory: {e}"))?;
         let safe_name: String = metadata
@@ -226,12 +229,15 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
     Ok(meta)
 }
 pub struct SessionReader {
-    pub metadata: Metadata,
+    metadata: Metadata,
     rows: csv::StringRecordsIntoIter<BoundedCsv>,
     pending: Option<csv::StringRecord>,
     last_block: Option<u64>,
 }
 impl SessionReader {
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
     pub fn open(path: &Path) -> Result<Self> {
         let metadata = read_metadata(path)?;
         let mut csv = csv::Reader::from_reader(BoundedCsv::open(&path.join("raw.csv"))?);

@@ -187,7 +187,7 @@ impl Worker {
         let path = self
             .writer
             .as_ref()
-            .map(|w| w.directory.join("raw.csv").display().to_string());
+            .map(|w| w.directory().join("raw.csv").display().to_string());
         let now = self.now();
         if path.is_some() {
             let s = self.status.lock().unwrap_or_else(|p| p.into_inner());

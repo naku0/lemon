@@ -302,7 +302,7 @@ fn session_roundtrip_preserves_raw_values_sequences_flags_and_timing() {
     })
     .expect("marker");
     w.flush().expect("flush");
-    let mut r = SessionReader::open(&w.directory).expect("reader");
+    let mut r = SessionReader::open(w.directory()).expect("reader");
     assert_eq!(r.next_block().expect("a"), Some(a));
     assert_eq!(r.next_block().expect("b"), Some(b));
     assert!(r.next_block().expect("eof").is_none());
@@ -437,7 +437,7 @@ fn replay_preserves_source_time_at_changed_speed() {
     writer.write_block(&a).expect("a");
     writer.write_block(&b).expect("b");
     writer.flush().expect("flush");
-    let mut replay = source::Replay::open(&writer.directory, 20.).expect("replay");
+    let mut replay = source::Replay::open(writer.directory(), 20.).expect("replay");
     let start = Instant::now();
     let mut blocks = Vec::new();
     loop {
@@ -479,7 +479,7 @@ fn replay_includes_multiline_markers_with_original_timestamps() {
         })
         .expect("event");
     writer.flush().expect("flush");
-    let mut replay = source::Replay::open(&writer.directory, 100.).expect("replay");
+    let mut replay = source::Replay::open(writer.directory(), 100.).expect("replay");
     let start = Instant::now();
     let mut found = false;
     loop {
@@ -503,14 +503,14 @@ fn oversized_or_corrupt_csv_reports_errors() {
     let mut writer = SessionWriter::create(&temp.0, &Metadata::new(config())).expect("writer");
     writer.write_block(&tone(0, 25, 0, 10., 2.)).expect("block");
     writer.flush().expect("flush");
-    let file = writer.directory.join("raw.csv");
+    let file = writer.directory().join("raw.csv");
     let original = fs::read_to_string(&file).expect("csv");
     let header = original.lines().next().expect("header");
     fs::write(&file, format!("{header}\n\"{}", "x".repeat(100_000))).expect("corrupt file");
-    let mut reader = SessionReader::open(&writer.directory).expect("header");
+    let mut reader = SessionReader::open(writer.directory()).expect("header");
     assert!(reader.next_block().is_err());
     fs::write(&file, "not,our,header\n1,2,3\n").expect("bad header");
-    assert!(SessionReader::open(&writer.directory).is_err());
+    assert!(SessionReader::open(writer.directory()).is_err());
 }
 #[test]
 fn asynchronous_channels_keep_individual_sequences_and_empty_cells() {
@@ -526,7 +526,7 @@ fn asynchronous_channels_keep_individual_sequences_and_empty_cells() {
     });
     writer.write_block(&block).expect("write");
     writer.flush().expect("flush");
-    let mut reader = SessionReader::open(&writer.directory).expect("reader");
+    let mut reader = SessionReader::open(writer.directory()).expect("reader");
     assert_eq!(reader.next_block().expect("read"), Some(block));
 }
 #[test]
