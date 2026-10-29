@@ -5,11 +5,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct Entry {
-    pub path: PathBuf,
-    pub protocol: Protocol,
-    pub hash: String,
-    pub trials: usize,
-    pub seconds: f64,
+    path: PathBuf,
+    protocol: Protocol,
+    hash: String,
+    trials: usize,
+    seconds: f64,
+}
+impl Entry {
+    pub fn new(
+        path: PathBuf,
+        protocol: Protocol,
+        hash: String,
+        trials: usize,
+        seconds: f64,
+    ) -> Self {
+        Self {
+            path,
+            protocol,
+            hash,
+            trials,
+            seconds,
+        }
+    }
+    pub fn protocol(&self) -> &Protocol {
+        &self.protocol
+    }
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+    pub fn trial_count(&self) -> usize {
+        self.trials
+    }
+    pub fn estimated_seconds(&self) -> f64 {
+        self.seconds
+    }
 }
 pub fn discover(directory: &Path) -> Result<(Vec<Entry>, Vec<String>)> {
     let mut entries = Vec::new();
@@ -48,9 +77,27 @@ pub fn discover(directory: &Path) -> Result<(Vec<Entry>, Vec<String>)> {
 }
 #[derive(Clone, Default)]
 pub struct Queue {
-    pub entries: Vec<Entry>,
+    entries: Vec<Entry>,
 }
 impl Queue {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    pub fn entry(&self, index: usize) -> Option<&Entry> {
+        self.entries.get(index)
+    }
+    pub fn add(&mut self, entry: Entry) {
+        self.entries.push(entry);
+    }
+    pub fn remove(&mut self, index: usize) -> Option<Entry> {
+        (index < self.entries.len()).then(|| self.entries.remove(index))
+    }
     pub fn move_item(&mut self, from: usize, to: usize) {
         if from < self.entries.len() && to < self.entries.len() {
             self.entries.swap(from, to);
@@ -81,25 +128,56 @@ pub struct ExecutionOutcome {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionItem {
-    pub order: usize,
-    pub protocol_id: String,
-    pub name: String,
-    pub relative_path: PathBuf,
-    pub status: ItemStatus,
-    pub completed_trials: usize,
-    pub total_trials: usize,
-    pub warnings: Vec<String>,
+    order: usize,
+    protocol_id: String,
+    name: String,
+    relative_path: PathBuf,
+    status: ItemStatus,
+    completed_trials: usize,
+    total_trials: usize,
+    warnings: Vec<String>,
+}
+impl SessionItem {
+    pub fn order(&self) -> usize {
+        self.order
+    }
+    pub fn protocol_id(&self) -> &str {
+        &self.protocol_id
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn relative_path(&self) -> &Path {
+        &self.relative_path
+    }
+    pub fn status(&self) -> ItemStatus {
+        self.status
+    }
+    pub fn completed_trials(&self) -> usize {
+        self.completed_trials
+    }
+    pub fn total_trials(&self) -> usize {
+        self.total_trials
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
-    pub schema_version: u32,
-    pub id: String,
-    pub name: String,
-    pub started_unix_ms: u128,
-    pub ended_unix_ms: Option<u128>,
-    pub source: SourceConfig,
-    pub montage: SessionConfig,
-    pub experiments: Vec<SessionItem>,
+    schema_version: u32,
+    id: String,
+    name: String,
+    started_unix_ms: u128,
+    ended_unix_ms: Option<u128>,
+    source: SourceConfig,
+    montage: SessionConfig,
+    experiments: Vec<SessionItem>,
+}
+impl Session {
+    pub fn experiments(&self) -> &[SessionItem] {
+        &self.experiments
+    }
 }
 pub fn now_ms() -> u128 {
     SystemTime::now()
@@ -170,10 +248,10 @@ impl Session {
         montage: SessionConfig,
     ) -> Result<(Self, PathBuf)> {
         validate_name(name)?;
-        if queue.entries.is_empty() {
+        if queue.is_empty() {
             return Err("Добавьте хотя бы один эксперимент.".into());
         }
-        for entry in &queue.entries {
+        for entry in queue.entries() {
             entry.protocol.validate()?;
         }
         fs::create_dir_all(root)
@@ -204,7 +282,7 @@ impl Session {
             source,
             montage,
             experiments: queue
-                .entries
+                .entries()
                 .iter()
                 .enumerate()
                 .map(|(i, e)| SessionItem {

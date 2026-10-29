@@ -19,11 +19,11 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn from_entry(entry: &experiment::library::Entry) -> Result<Self> {
+    pub fn from_entry(entry: &experiment::Entry) -> Result<Self> {
         Ok(Self {
-            protocol: entry.protocol.clone(),
-            protocol_hash: entry.hash.clone(),
-            plan: entry.protocol.resolve()?,
+            protocol: entry.protocol().clone(),
+            protocol_hash: entry.hash().to_string(),
+            plan: entry.protocol().resolve()?,
             headless: false,
         })
     }
@@ -278,7 +278,7 @@ pub fn start(
 mod tests {
     use super::*;
     use core_types::{SessionConfig, SourceConfig};
-    use experiment::library::{Entry, ExecutionOutcome, ItemStatus, Queue, Session};
+    use experiment::{Entry, ExecutionOutcome, ItemStatus, Queue, Session};
     use std::fs;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -318,16 +318,16 @@ mod tests {
         ));
         let protocol = protocol();
         let plan = protocol.resolve().expect("plan");
-        let entry = Entry {
-            path: root.join("protocol.json"),
-            protocol: protocol.clone(),
-            hash: "sha256:test".into(),
-            trials: plan.len(),
-            seconds: 33.0,
-        };
-        let queue = Queue {
-            entries: vec![entry.clone(), entry],
-        };
+        let entry = Entry::new(
+            root.join("protocol.json"),
+            protocol.clone(),
+            "sha256:test".into(),
+            plan.len(),
+            33.0,
+        );
+        let mut queue = Queue::default();
+        queue.add(entry.clone());
+        queue.add(entry);
         let (mut session, session_directory) = Session::create(
             &root,
             "session",
@@ -421,22 +421,22 @@ mod tests {
                 },
             )
             .expect("commit failure");
-        assert_eq!(session.experiments[0].status, ItemStatus::Failed);
+        assert_eq!(session.experiments()[0].status(), ItemStatus::Failed);
         assert!(session_directory
-            .join(&session.experiments[0].relative_path)
+            .join(session.experiments()[0].relative_path())
             .join("raw.csv")
             .is_file());
-        assert!(session.experiments[0]
-            .warnings
+        assert!(session.experiments()[0]
+            .warnings()
             .iter()
             .any(|warning| warning.contains("simulated failure")));
-        assert_eq!(session.experiments[1].status, ItemStatus::NotStarted);
+        assert_eq!(session.experiments()[1].status(), ItemStatus::NotStarted);
         let persisted: Session = serde_json::from_slice(
             &fs::read(session_directory.join("session.json")).expect("session.json"),
         )
         .expect("persisted session");
-        assert_eq!(persisted.experiments[0].status, ItemStatus::Failed);
-        assert_eq!(persisted.experiments[1].status, ItemStatus::NotStarted);
+        assert_eq!(persisted.experiments()[0].status(), ItemStatus::Failed);
+        assert_eq!(persisted.experiments()[1].status(), ItemStatus::NotStarted);
         fs::remove_dir_all(root).expect("remove test directory");
     }
 }

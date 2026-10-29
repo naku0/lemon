@@ -2,7 +2,7 @@
 use crate::experiment_controller;
 use app::Runtime;
 use core_types::{Command, Config, RecordingRequest, Result};
-use experiment::library::{self, ExecutionOutcome, ItemStatus, Session};
+use experiment::{self, Entry, ExecutionOutcome, ItemStatus, Session};
 use std::{
     collections::BTreeMap,
     fs,
@@ -11,8 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tui::{
-    experiment_library::{KeyCode, Screen},
-    settings::Settings,
+    settings::Settings, ActiveConfiguration, HomeChoice, KeyCode, Selection, SessionScreen,
     UiOptions,
 };
 
@@ -97,7 +96,7 @@ fn preflight(
     config: &Config,
     warnings: &mut Vec<String>,
 ) -> Result<PreflightDecision> {
-    let mut screen = Screen::open()?;
+    let mut screen = SessionScreen::open()?;
     let started = Instant::now();
     let mut first = None;
     let mut count = 0u64;
@@ -240,33 +239,27 @@ pub fn run(
         } else {
             config.source.serial_channel_tags.clone()
         };
-        let active = tui::experiment_library::ActiveConfiguration {
+        let active = ActiveConfiguration {
             file: &config_file,
             source: &config.source.mode,
             ports: &config.source.ports,
             channels: &channel_names,
             sample_rate_hz: config.source.sample_rate_hz,
         };
-        match tui::experiment_library::select(
+        match tui::select_session(
             &directory,
             Path::new(&config.recording_dir),
             config.source.mode == "synthetic",
             &active,
         )? {
-            tui::experiment_library::HomeChoice::Quit => return Ok(()),
-            tui::experiment_library::HomeChoice::Replay(path) => {
-                run_child(&["run", "replay"], Some(&path), None)?
-            }
-            tui::experiment_library::HomeChoice::Analyze { input, output } => {
+            HomeChoice::Quit => return Ok(()),
+            HomeChoice::Replay(path) => run_child(&["run", "replay"], Some(&path), None)?,
+            HomeChoice::Analyze { input, output } => {
                 run_child(&["run", "analyze"], Some(&input), Some(&output))?
             }
-            tui::experiment_library::HomeChoice::Plugins => {
-                settings = auxiliary(&config, settings, &settings_path, 6)?
-            }
-            tui::experiment_library::HomeChoice::Settings => {
-                settings = auxiliary(&config, settings, &settings_path, 5)?
-            }
-            tui::experiment_library::HomeChoice::Session(selection) => {
+            HomeChoice::Plugins => settings = auxiliary(&config, settings, &settings_path, 6)?,
+            HomeChoice::Settings => settings = auxiliary(&config, settings, &settings_path, 5)?,
+            HomeChoice::Session(selection) => {
                 return conduct(config, settings, settings_path, selection)
             }
         }
@@ -277,7 +270,7 @@ fn conduct(
     config: Config,
     settings: Settings,
     settings_path: PathBuf,
-    mut selection: tui::experiment_library::Selection,
+    mut selection: Selection,
 ) -> Result<()> {
     let mut preflight_warnings = Vec::new();
     loop {
@@ -290,7 +283,7 @@ fn conduct(
         if decision == PreflightDecision::Start {
             break;
         }
-        let Some(updated) = tui::experiment_library::revise_saving(selection)? else {
+        let Some(updated) = tui::revise_saving(selection)? else {
             return Ok(());
         };
         selection = updated;
@@ -303,10 +296,10 @@ fn conduct(
         config.session.clone(),
     )?;
     let result = (|| -> Result<()> {
-        for (index, entry) in selection.queue.entries.iter().enumerate() {
+        for (index, entry) in selection.queue.entries().iter().enumerate() {
             let mut current = config.clone();
             current.recording_dir = session_dir.to_string_lossy().into_owned();
-            current.session.name = format!("{:02}-{}", index + 1, entry.protocol.id);
+            current.session.name = format!("{:02}-{}", index + 1, entry.protocol().id);
             let warnings = if index == 0 {
                 std::mem::take(&mut preflight_warnings)
             } else {
@@ -314,13 +307,14 @@ fn conduct(
             };
             let outcome = execute(&current, &settings, &settings_path, entry, warnings);
             session.commit_item(&session_dir, index, outcome)?;
-            let item = &session.experiments[index];
-            if matches!(item.status, ItemStatus::Failed | ItemStatus::Aborted) {
+            let item = &session.experiments()[index];
+            if matches!(item.status(), ItemStatus::Failed | ItemStatus::Aborted) {
                 break;
             }
-            if index + 1 < selection.queue.entries.len() {
-                let mut screen = Screen::open()?;
-                let body=format!("{}\nСтатус: {:?}\nСохранены завершённые подходы: {} / {}\nНезавершённые: {}\nЗапись закрыта и сохранена: {}\n\nСледующий: {}",item.name,item.status,item.completed_trials,item.total_trials,item.total_trials.saturating_sub(item.completed_trials),session_dir.join(&item.relative_path).display(),selection.queue.entries[index+1].protocol.display_name);
+            if index + 1 < selection.queue.len() {
+                let mut screen = SessionScreen::open()?;
+                let next = selection.queue.entry(index + 1).expect("next queue entry");
+                let body=format!("{}\nСтатус: {:?}\nСохранены завершённые подходы: {} / {}\nНезавершённые: {}\nЗапись закрыта и сохранена: {}\n\nСледующий: {}",item.name(),item.status(),item.completed_trials(),item.total_trials(),item.total_trials().saturating_sub(item.completed_trials()),session_dir.join(item.relative_path()).display(),next.protocol().display_name);
                 let proceed = loop {
                     match screen.show(
                         "Задание завершено",
@@ -341,26 +335,26 @@ fn conduct(
     })();
     session.finish(&session_dir)?;
     result?;
-    let mut screen = Screen::open()?;
-    let mut selected = 0;
+    let mut screen = SessionScreen::open()?;
+    let mut selected = 0usize;
     let mut message = String::new();
     loop {
         let body = format!(
             "{}\n{message}\n\n{}",
             session_dir.display(),
             session
-                .experiments
+                .experiments()
                 .iter()
                 .enumerate()
                 .map(|(i, e)| format!(
                     "{} {}: {:?} — {}/{}\n{}\n{}",
                     if i == selected { ">" } else { " " },
-                    e.name,
-                    e.status,
-                    e.completed_trials,
-                    e.total_trials,
-                    session_dir.join(&e.relative_path).display(),
-                    e.warnings.join("\n")
+                    e.name(),
+                    e.status(),
+                    e.completed_trials(),
+                    e.total_trials(),
+                    session_dir.join(e.relative_path()).display(),
+                    e.warnings().join("\n")
                 ))
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -372,9 +366,9 @@ fn conduct(
         )? {
             Some(KeyCode::Esc) => return Ok(()),
             Some(KeyCode::Up) => selected = selected.saturating_sub(1),
-            Some(KeyCode::Down) => selected = (selected + 1).min(session.experiments.len() - 1),
+            Some(KeyCode::Down) => selected = (selected + 1).min(session.experiments().len() - 1),
             Some(KeyCode::Char(c @ ('o' | 'O' | 'a' | 'A'))) => {
-                let path = session_dir.join(&session.experiments[selected].relative_path);
+                let path = session_dir.join(session.experiments()[selected].relative_path());
                 if !path.join("metadata.json").is_file() {
                     message = "У этого эксперимента нет сохранённой записи.".into();
                     continue;
@@ -392,12 +386,12 @@ fn conduct(
                     command.arg("--output").arg(session_dir.join(format!(
                         "analysis-{}-{}",
                         selected + 1,
-                        library::now_ms()
+                        experiment::now_ms()
                     )));
                 }
                 let result = command.status();
                 message = format!("{mode}: {result:?}");
-                screen = Screen::open()?;
+                screen = SessionScreen::open()?;
             }
             _ => {}
         }
@@ -463,7 +457,7 @@ fn execute(
     config: &Config,
     settings: &Settings,
     settings_path: &Path,
-    entry: &library::Entry,
+    entry: &Entry,
     warnings: Vec<String>,
 ) -> ExecutionOutcome {
     let mut outcome = ExecutionOutcome {

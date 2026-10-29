@@ -1,14 +1,13 @@
 //! Interactive protocol selection and filesystem navigation. No acquisition here.
 use crate::TerminalGuard;
 use core_types::Result;
-pub use crossterm::event::KeyCode;
 use crossterm::{
     cursor,
-    event::{self, Event, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{self, EnterAlternateScreen},
 };
-use experiment::library::{discover, Queue};
+use experiment::{discover, Queue};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
@@ -147,7 +146,7 @@ impl Screen {
                 Some(KeyCode::Char('s'|'S'))=>return Ok(Some(current)),Some(KeyCode::Esc)=>return Ok(None),
                 Some(KeyCode::Char('p'|'P'))=>if let Some(p)=self.input("Путь к папке",&current.to_string_lossy())?{current=PathBuf::from(p);selected=0;message.clear();},
                 Some(KeyCode::Char('n'|'N'))=>if let Some(name)=self.input("Имя нового каталога","")? {
-                    match experiment::library::validate_name(&name).and_then(|()|std::fs::create_dir(current.join(&name)).map_err(|e|e.to_string())) {
+                    match experiment::validate_name(&name).and_then(|()|std::fs::create_dir(current.join(&name)).map_err(|e|e.to_string())) {
                         Ok(())=>{current=current.join(name);selected=0;message.clear();},Err(e)=>message=e,
                     }
                 },_=>{}
@@ -163,34 +162,32 @@ pub struct Selection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WizardStep {
+enum WizardStep {
     Program,
     Saving,
 }
 
-pub struct Wizard {
-    pub step: WizardStep,
-    pub queue: Queue,
-    pub root: PathBuf,
-    pub name: String,
-    pub selected: usize,
-    pub selected_program: usize,
-    pub message: String,
+struct Wizard {
+    step: WizardStep,
+    queue: Queue,
+    root: PathBuf,
+    name: String,
+    selected_program: usize,
+    message: String,
 }
 impl Wizard {
-    pub fn new(root: &Path, demo: bool) -> Self {
+    fn new(root: &Path, demo: bool) -> Self {
         Self {
             step: WizardStep::Program,
             queue: Queue::default(),
             root: root.to_path_buf(),
             name: if demo { "demo-session" } else { "eeg-session" }.into(),
-            selected: 0,
             selected_program: 0,
             message: String::new(),
         }
     }
-    pub fn continue_to_saving(&mut self) -> bool {
-        if self.queue.entries.is_empty() {
+    fn continue_to_saving(&mut self) -> bool {
+        if self.queue.is_empty() {
             self.message = "Добавьте хотя бы одно задание, чтобы продолжить.".into();
             false
         } else {
@@ -199,11 +196,11 @@ impl Wizard {
             true
         }
     }
-    pub fn back(&mut self) {
+    fn back(&mut self) {
         self.step = WizardStep::Program;
         self.message.clear();
     }
-    pub fn into_selection(self) -> Selection {
+    fn into_selection(self) -> Selection {
         Selection {
             queue: self.queue,
             root: self.root,
@@ -274,7 +271,7 @@ fn home(screen: &mut Screen, active: &ActiveConfiguration<'_>) -> Result<Option<
     }
 }
 
-pub fn select(
+pub fn select_session(
     directory: &Path,
     root: &Path,
     demo: bool,
@@ -298,7 +295,7 @@ pub fn select(
                 selected_library = selected_library.min(entries.len().saturating_sub(1));
                 wizard.selected_program = wizard
                     .selected_program
-                    .min(wizard.queue.entries.len().saturating_sub(1));
+                    .min(wizard.queue.len().saturating_sub(1));
                 let (trials, seconds) = wizard.queue.totals();
                 let mut body = format!(
                     "Выберите задания, которые человек выполнит в этой EEG-сессии.\n{}\n\nГотовые задания{}\n",
@@ -318,20 +315,20 @@ pub fn select(
                         } else {
                             " "
                         },
-                        entry.protocol.display_name,
-                        entry.trials,
-                        entry.seconds / 60.,
-                        entry.protocol.description
+                        entry.protocol().display_name,
+                        entry.trial_count(),
+                        entry.estimated_seconds() / 60.,
+                        entry.protocol().description
                     ));
                 }
                 body.push_str(&format!(
                     "\nВ этой сессии{}\n",
                     if focus_program { "  ◀" } else { "" }
                 ));
-                if wizard.queue.entries.is_empty() {
+                if wizard.queue.is_empty() {
                     body.push_str("  Пока ничего не выбрано.\n");
                 }
-                for (i, entry) in wizard.queue.entries.iter().enumerate() {
+                for (i, entry) in wizard.queue.entries().iter().enumerate() {
                     body.push_str(&format!(
                         "{} {}. {}\n",
                         if focus_program && i == wizard.selected_program {
@@ -340,16 +337,16 @@ pub fn select(
                             " "
                         },
                         i + 1,
-                        entry.protocol.display_name
+                        entry.protocol().display_name
                     ));
                 }
                 body.push_str(&format!(
                     "\nИтого: {} задания · {trials} подходов · около {:.1} мин\n{}",
-                    wizard.queue.entries.len(),
+                    wizard.queue.len(),
                     seconds / 60.,
                     wizard.message
                 ));
-                let next = if wizard.queue.entries.is_empty() {
+                let next = if wizard.queue.is_empty() {
                     "Продолжить пока нельзя: добавьте хотя бы одно задание."
                 } else {
                     "[→] Продолжить к сохранению"
@@ -360,19 +357,19 @@ pub fn select(
                     },
                     Some(KeyCode::Tab)=>focus_program = !focus_program,
                     Some(KeyCode::Up)=>if focus_program {wizard.selected_program=wizard.selected_program.saturating_sub(1)}else{selected_library=selected_library.saturating_sub(1)},
-                    Some(KeyCode::Down)=>if focus_program {wizard.selected_program=(wizard.selected_program+1).min(wizard.queue.entries.len().saturating_sub(1))}else{selected_library=(selected_library+1).min(entries.len().saturating_sub(1))},
-                    Some(KeyCode::Enter) if !focus_program=>if let Some(entry)=entries.get(selected_library){wizard.queue.entries.push(entry.clone());wizard.message=format!("Добавлено: {}",entry.protocol.display_name);},
-                    Some(KeyCode::Enter) if focus_program=>if let Some(entry)=wizard.queue.entries.get(wizard.selected_program){show_details(&mut screen,entry)?;},
-                    Some(KeyCode::Delete|KeyCode::Backspace) if focus_program && !wizard.queue.entries.is_empty()=>{wizard.queue.entries.remove(wizard.selected_program);wizard.message="Задание удалено из сессии.".into();},
+                    Some(KeyCode::Down)=>if focus_program {wizard.selected_program=(wizard.selected_program+1).min(wizard.queue.len().saturating_sub(1))}else{selected_library=(selected_library+1).min(entries.len().saturating_sub(1))},
+                    Some(KeyCode::Enter) if !focus_program=>if let Some(entry)=entries.get(selected_library){wizard.queue.add(entry.clone());wizard.message=format!("Добавлено: {}",entry.protocol().display_name);},
+                    Some(KeyCode::Enter) if focus_program=>if let Some(entry)=wizard.queue.entry(wizard.selected_program){show_details(&mut screen,entry)?;},
+                    Some(KeyCode::Delete|KeyCode::Backspace) if focus_program && !wizard.queue.is_empty()=>{wizard.queue.remove(wizard.selected_program);wizard.message="Задание удалено из сессии.".into();},
                     Some(KeyCode::Char('[')|KeyCode::PageUp) if focus_program && wizard.selected_program>0=>{wizard.queue.move_item(wizard.selected_program,wizard.selected_program-1);wizard.selected_program-=1;wizard.message="Задание перемещено выше.".into();},
-                    Some(KeyCode::Char(']')|KeyCode::PageDown) if focus_program && wizard.selected_program+1<wizard.queue.entries.len()=>{wizard.queue.move_item(wizard.selected_program,wizard.selected_program+1);wizard.selected_program+=1;wizard.message="Задание перемещено ниже.".into();},
+                    Some(KeyCode::Char(']')|KeyCode::PageDown) if focus_program && wizard.selected_program+1<wizard.queue.len()=>{wizard.queue.move_item(wizard.selected_program,wizard.selected_program+1);wizard.selected_program+=1;wizard.message="Задание перемещено ниже.".into();},
                     Some(KeyCode::Right)=>{wizard.continue_to_saving();},
                     Some(KeyCode::Char('p'|'P'))=>if let Some(path)=screen.folder(&directory)?{directory=path;selected_library=0;},
                     _=>{}
                 }
             }
             WizardStep::Saving => {
-                let preview = experiment::library::planned_session_path(&wizard.root, &wizard.name);
+                let preview = experiment::planned_session_path(&wizard.root, &wizard.name);
                 let (final_path, conflict) = preview
                     .clone()
                     .unwrap_or_else(|_| (wizard.root.join(&wizard.name), false));
@@ -380,8 +377,8 @@ pub fn select(
                 match screen.show("Шаг 2 из 4 · Сохранение",&body,"[F] Выбрать папку   [N] Изменить имя   [Enter] Проверить папку и продолжить\n[←/Esc] Назад к программе сессии")? {
                     Some(KeyCode::Esc|KeyCode::Left)=>wizard.back(),
                     Some(KeyCode::Char('f'|'F'))=>if let Some(path)=screen.folder(&wizard.root)?{wizard.root=path;wizard.message.clear();},
-                    Some(KeyCode::Char('n'|'N'))=>if let Some(name)=screen.input("Имя сессии",&wizard.name)? {match experiment::library::validate_name(&name){Ok(())=>{wizard.name=name;wizard.message.clear();},Err(e)=>wizard.message=e}},
-                    Some(KeyCode::Enter)=>match experiment::library::verify_output(&wizard.root,&wizard.name){Ok((path,conflict))=>{wizard.message=if conflict{format!("Папка доступна. Будет создано: {}",path.display())}else{"Папка доступна для записи.".into()};return Ok(HomeChoice::Session(wizard.into_selection()));},Err(e)=>wizard.message=e},
+                    Some(KeyCode::Char('n'|'N'))=>if let Some(name)=screen.input("Имя сессии",&wizard.name)? {match experiment::validate_name(&name){Ok(())=>{wizard.name=name;wizard.message.clear();},Err(e)=>wizard.message=e}},
+                    Some(KeyCode::Enter)=>match experiment::verify_output(&wizard.root,&wizard.name){Ok((path,conflict))=>{wizard.message=if conflict{format!("Папка доступна. Будет создано: {}",path.display())}else{"Папка доступна для записи.".into()};return Ok(HomeChoice::Session(wizard.into_selection()));},Err(e)=>wizard.message=e},
                     _=>{}
                 }
             }
@@ -451,9 +448,8 @@ pub fn revise_saving(mut selection: Selection) -> Result<Option<Selection>> {
     let mut message =
         "Параметры сессии сохранены. Измените их или повторите проверку оборудования.".to_string();
     loop {
-        let (path, conflict) =
-            experiment::library::planned_session_path(&selection.root, &selection.name)
-                .unwrap_or_else(|_| (selection.root.join(&selection.name), false));
+        let (path, conflict) = experiment::planned_session_path(&selection.root, &selection.name)
+            .unwrap_or_else(|_| (selection.root.join(&selection.name), false));
         let body = format!(
             "Корневая папка\n  {}\n\nИмя сессии\n  {}\n\nИтоговый путь\n  {}\n{}\n\n{message}",
             selection.root.display(),
@@ -468,21 +464,21 @@ pub fn revise_saving(mut selection: Selection) -> Result<Option<Selection>> {
         match screen.show("Шаг 2 из 4 · Сохранение",&body,"[F] Выбрать папку   [N] Изменить имя   [Enter] Снова проверить оборудование\n[Esc] Завершить без записи")? {
             Some(KeyCode::Esc)=>return Ok(None),
             Some(KeyCode::Char('f'|'F'))=>if let Some(path)=screen.folder(&selection.root)?{selection.root=path;message.clear();},
-            Some(KeyCode::Char('n'|'N'))=>if let Some(name)=screen.input("Имя сессии",&selection.name)?{match experiment::library::validate_name(&name){Ok(())=>{selection.name=name;message.clear()},Err(e)=>message=e}},
-            Some(KeyCode::Enter)=>match experiment::library::verify_output(&selection.root,&selection.name){Ok(_)=>return Ok(Some(selection)),Err(e)=>message=e},_=>{}
+            Some(KeyCode::Char('n'|'N'))=>if let Some(name)=screen.input("Имя сессии",&selection.name)?{match experiment::validate_name(&name){Ok(())=>{selection.name=name;message.clear()},Err(e)=>message=e}},
+            Some(KeyCode::Enter)=>match experiment::verify_output(&selection.root,&selection.name){Ok(_)=>return Ok(Some(selection)),Err(e)=>message=e},_=>{}
         }
     }
 }
 
-fn show_details(screen: &mut Screen, entry: &experiment::library::Entry) -> Result<()> {
+fn show_details(screen: &mut Screen, entry: &experiment::Entry) -> Result<()> {
     let details = format!(
         "{}\n{}\n\n{} подходов · около {:.1} мин\n\n{}",
-        entry.protocol.display_name,
-        entry.protocol.description,
-        entry.trials,
-        entry.seconds / 60.,
+        entry.protocol().display_name,
+        entry.protocol().description,
+        entry.trial_count(),
+        entry.estimated_seconds() / 60.,
         entry
-            .protocol
+            .protocol()
             .trials
             .iter()
             .map(|t| format!(
@@ -513,14 +509,14 @@ mod wizard_tests {
         let (entries, _) =
             discover(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../experiments"))
                 .expect("protocol library");
-        wizard.queue.entries.push(entries[0].clone());
+        wizard.queue.add(entries[0].clone());
         wizard.root = "chosen".into();
         wizard.name = "subject-1".into();
         assert!(wizard.continue_to_saving());
         assert_eq!(wizard.step, WizardStep::Saving);
         wizard.back();
         assert_eq!(wizard.step, WizardStep::Program);
-        assert_eq!(wizard.queue.entries.len(), 1);
+        assert_eq!(wizard.queue.len(), 1);
         assert_eq!(wizard.root, PathBuf::from("chosen"));
         assert_eq!(wizard.name, "subject-1");
     }

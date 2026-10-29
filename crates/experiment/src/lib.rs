@@ -10,8 +10,12 @@ use std::{
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub mod library;
+mod library;
 mod semantic;
+pub use library::{
+    discover, now_ms, planned_session_path, validate_name, verify_output, Entry, ExecutionOutcome,
+    ItemStatus, Queue, Session, SessionItem,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,16 +1,21 @@
 //! Presentation, bounded result histories and keyboard. No signal processing here.
-pub mod experiment_library;
-pub mod history;
+mod experiment_library;
+mod history;
 mod render;
 pub mod settings;
 mod settings_ui;
-pub mod waveform;
+mod waveform;
 use core_types::*;
+pub use crossterm::event::KeyCode;
 use crossterm::{
     cursor,
-    event::{self, Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{self, Event as TerminalEvent, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+pub use experiment_library::{
+    revise_saving, select_session, ActiveConfiguration, HomeChoice, Screen as SessionScreen,
+    Selection,
 };
 use history::BandHistory;
 use ratatui::{backend::CrosstermBackend, Terminal};
