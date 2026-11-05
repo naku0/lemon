@@ -1,10 +1,10 @@
 //! Interactive protocol selection and filesystem navigation. No acquisition here.
-use crate::{settings::Palette, settings::Settings, TerminalGuard, TerminalPresentation};
-use core_types::Result;
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    terminal,
+#![allow(dead_code)]
+use crate::{
+    enter_terminal, settings::Palette, settings::Settings, TerminalGuard, TerminalPresentation,
 };
+use core_types::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use experiment::{discover, Queue};
 use ratatui::{
     backend::CrosstermBackend,
@@ -34,10 +34,7 @@ impl Screen {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("Интерактивный запуск требует терминала. Для автоматизации используйте run experiment --headless.".into());
         }
-        terminal::enable_raw_mode().map_err(|e| e.to_string())?;
-        let terminal_lifecycle = TerminalGuard {
-            presentation: TerminalPresentation::Inline,
-        };
+        let terminal_lifecycle = enter_terminal(TerminalPresentation::Inline.plan())?;
         let terminal =
             Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
         Ok(Self {

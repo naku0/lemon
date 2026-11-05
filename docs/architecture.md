@@ -50,13 +50,14 @@ CLI остаётся тонким адаптером `RunAction::Study`.
 проверкой итогового sidecar, переносом каталога записи и атомарным session manifest.
 `app` передаёт ему единый `ExecutionOutcome` и не редактирует `SessionItem` напрямую.
 `experiment::semantic` нормализует v2 в совместимый trial plan.
-`tui::experiment_library` отвечает за библиотеку и браузер папок через themed session
-surface: он получает активные `Settings`, использует ту же палитру, что и основной
-TUI, и не переключает alternate screen самостоятельно. Пока это адаптер с собственным
-polling loop; перенос его состояний в общий `tui::View` и единый event loop остаётся
-следующим этапом рефакторинга. `app::interactive` координирует preflight, отдельные
-runtime/записи и переходы между экспериментами; этот слой не владеет session storage.
-Основной экран задания отделён от диагностических графиков.
+Основной `tui::View` владеет состояниями Home, Program, Saving и FolderPicker. Они
+используют один renderer, event loop и terminal lifecycle; файловые операции проходят
+через `FolderAccess`, конкретный адаптер которого находится в `app`. Legacy
+`tui::experiment_library::Screen` пока обслуживает только preflight, переходы между
+заданиями и summary через отдельный polling loop. Их перенос в основной `View`
+остаётся следующим Runtime-этапом. `app::interactive` координирует preflight,
+отдельные runtime/записи и переходы между экспериментами; этот слой не владеет
+session storage. Основной экран задания отделён от диагностических графиков.
 
 Terminal lifecycle задаётся явной политикой `TerminalPresentation`: guided-запуск
 использует `Inline`, обычные dashboard и direct experiment — `Alternate`, headless и

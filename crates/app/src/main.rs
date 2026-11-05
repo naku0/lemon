@@ -612,10 +612,11 @@ fn run() -> Result<()> {
                     experiment: experiment_ui,
                     presentation: cli::terminal_presentation(&cli)
                         .unwrap_or(TerminalPresentation::Alternate),
+                    guided: None,
                 },
             ) {
                 Ok(updated) => {
-                    settings = updated;
+                    settings = updated.settings;
                     Ok(())
                 }
                 Err(e) => Err(e),

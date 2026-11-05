@@ -1,7 +1,7 @@
 //! Interactive session coordinator; each item uses the ordinary runtime/engine.
 use crate::experiment_controller;
 use app::Runtime;
-use core_types::{Command, Config, RecordingRequest, Result};
+use core_types::{Broadcast, Command, Config, RecordingRequest, Result, RuntimeStatus};
 use experiment::{self, Entry, ExecutionOutcome, ItemStatus, Session};
 use std::{
     collections::BTreeMap,
@@ -11,9 +11,36 @@ use std::{
     time::{Duration, Instant},
 };
 use tui::{
-    settings::Settings, ActiveConfiguration, HomeChoice, KeyCode, Selection, SessionScreen,
-    TerminalPresentation, UiOptions,
+    settings::Settings, ActiveConfigurationOwned, KeyCode, Selection, SessionScreen,
+    TerminalPresentation, UiAction, UiOptions,
 };
+
+struct LocalFolderAccess;
+
+impl tui::FolderAccess for LocalFolderAccess {
+    fn directories(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let mut directories = fs::read_dir(root)
+            .map_err(|error| error.to_string())?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        directories.sort();
+        Ok(directories)
+    }
+
+    fn create_directory(&self, root: &Path, name: &str) -> Result<PathBuf> {
+        experiment::validate_name(name)?;
+        let path = root.join(name);
+        fs::create_dir(&path).map_err(|error| error.to_string())?;
+        Ok(path)
+    }
+
+    fn validate_directory(&self, path: &Path) -> Result<()> {
+        fs::read_dir(path)
+            .map(|_| ())
+            .map_err(|error| format!("не удалось прочитать каталог {}: {error}", path.display()))
+    }
+}
 
 fn protocols(directory: Option<PathBuf>, settings_path: &Path) -> Result<PathBuf> {
     if let Some(path) =
@@ -226,45 +253,80 @@ fn preflight(
 
 pub fn run(
     config: Config,
-    mut settings: Settings,
+    settings: Settings,
     settings_path: PathBuf,
     directory: Option<PathBuf>,
     config_file: String,
 ) -> Result<()> {
     let directory = protocols(directory, &settings_path)?;
-    loop {
-        let channel_names = if config.source.serial_channel_tags.is_empty() {
-            (0..config.source.channels)
-                .map(|index| format!("ch{index}"))
-                .collect::<Vec<_>>()
-        } else {
-            config.source.serial_channel_tags.clone()
-        };
-        let active = ActiveConfiguration {
-            file: &config_file,
-            source: &config.source.mode,
-            ports: &config.source.ports,
-            channels: &channel_names,
-            sample_rate_hz: config.source.sample_rate_hz,
-        };
-        match tui::select_session(
-            &directory,
-            Path::new(&config.recording_dir),
-            config.source.mode == "synthetic",
-            &active,
-            &settings,
-        )? {
-            HomeChoice::Quit => return Ok(()),
-            HomeChoice::Replay(path) => run_child(&["run", "replay"], Some(&path), None)?,
-            HomeChoice::Analyze { input, output } => {
-                run_child(&["run", "analyze"], Some(&input), Some(&output))?
-            }
-            HomeChoice::Plugins => settings = auxiliary(&config, settings, &settings_path, 6)?,
-            HomeChoice::Settings => settings = auxiliary(&config, settings, &settings_path, 5)?,
-            HomeChoice::Session(selection) => {
-                return conduct(config, settings, settings_path, selection)
-            }
+    let channel_names = if config.source.serial_channel_tags.is_empty() {
+        (0..config.source.channels)
+            .map(|index| format!("ch{index}"))
+            .collect::<Vec<_>>()
+    } else {
+        config.source.serial_channel_tags.clone()
+    };
+    let mut broadcast = Broadcast::default();
+    let subscription = broadcast.subscribe(1);
+    let (commands, _) = std::sync::mpsc::sync_channel(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let exit = tui::run(
+        &config,
+        &[],
+        subscription,
+        commands,
+        Arc::new(std::sync::Mutex::new(RuntimeStatus::default())),
+        stop,
+        UiOptions {
+            settings,
+            settings_path: settings_path.clone(),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            data_directory_locked: false,
+            experiment_directory: directory.display().to_string(),
+            experiment_session_name: config.session.name.clone(),
+            plugin_registry_path: plugins::default_registry_path().map_err(|e| e.to_string())?,
+            experiment: None,
+            presentation: TerminalPresentation::Inline,
+            guided: Some(tui::GuidedOptions {
+                protocols_directory: directory,
+                output_root: PathBuf::from(&config.recording_dir),
+                demo: config.source.mode == "synthetic",
+                configuration: ActiveConfigurationOwned {
+                    file: config_file,
+                    source: config.source.mode.clone(),
+                    ports: config.source.ports.clone(),
+                    channels: channel_names,
+                    sample_rate_hz: config.source.sample_rate_hz,
+                },
+                folder_access: Arc::new(LocalFolderAccess),
+            }),
+        },
+    )?;
+    match exit.action {
+        UiAction::StartGuidedSession { selection } => {
+            conduct(config, exit.settings, settings_path, selection)
         }
+        UiAction::OpenReplay => {
+            println!("{}", external_action_guidance(UiAction::OpenReplay));
+            Ok(())
+        }
+        UiAction::OpenAnalyze => {
+            println!("{}", external_action_guidance(UiAction::OpenAnalyze));
+            Ok(())
+        }
+        UiAction::OpenPlugins | UiAction::OpenSettings | UiAction::Exit => Ok(()),
+    }
+}
+
+fn external_action_guidance(action: UiAction) -> &'static str {
+    match action {
+        UiAction::OpenReplay => {
+            "Воспроизведение не запущено: выберите запись командой `lemon run replay <INPUT>`."
+        }
+        UiAction::OpenAnalyze => {
+            "Анализ не запущен: выберите запись командой `lemon run analyze <INPUT> --output <OUTPUT>`."
+        }
+        _ => "Действие не требует отдельного запуска.",
     }
 }
 
@@ -400,62 +462,6 @@ fn conduct(
     }
 }
 
-fn run_child(prefix: &[&str], input: Option<&Path>, output: Option<&Path>) -> Result<()> {
-    let mut command =
-        std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-    command.args(prefix);
-    if let Some(input) = input {
-        command.arg(input);
-    }
-    if let Some(output) = output {
-        command.arg("--output").arg(output);
-    }
-    let status = command
-        .status()
-        .map_err(|e| format!("Не удалось запустить действие: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Действие завершилось с кодом {status}"))
-    }
-}
-
-fn auxiliary(
-    config: &Config,
-    mut settings: Settings,
-    settings_path: &Path,
-    page: usize,
-) -> Result<Settings> {
-    let mut demo = config.clone();
-    demo.source = core_types::SourceConfig::default();
-    demo.source.mode = "synthetic".into();
-    settings.general.start_tab = page;
-    let mut runtime = Runtime::start(demo.clone(), source::open(&demo.source)?, false)?;
-    let updated = tui::run(
-        &demo,
-        &[],
-        runtime.subscription.take().ok_or("missing subscription")?,
-        runtime.commands.clone(),
-        runtime.status.clone(),
-        runtime.stop.clone(),
-        UiOptions {
-            settings,
-            settings_path: settings_path.to_path_buf(),
-            interrupt: Arc::new(AtomicBool::new(false)),
-            data_directory_locked: false,
-            experiment_directory: config.recording_dir.clone(),
-            experiment_session_name: config.session.name.clone(),
-            plugin_registry_path: plugins::default_registry_path().map_err(|e| e.to_string())?,
-            experiment: None,
-            presentation: TerminalPresentation::Inline,
-        },
-    );
-    let shutdown = runtime.shutdown();
-    let settings = updated?;
-    shutdown?;
-    Ok(settings)
-}
-
 fn execute(
     config: &Config,
     settings: &Settings,
@@ -542,6 +548,7 @@ fn execute(
                     .map_err(|e| e.to_string())?,
                 experiment: Some(ui),
                 presentation: TerminalPresentation::Inline,
+                guided: None,
             },
         );
         let _ = control.send(experiment::Control::Cancel(
@@ -615,5 +622,24 @@ mod tests {
         assert_eq!(readiness(20, 3.0, false, false), Readiness::Ready);
         assert_eq!(readiness(20, 3.0, false, true), Readiness::Warning);
         assert_eq!(readiness(20, 3.0, true, false), Readiness::Critical);
+    }
+
+    #[test]
+    fn replay_and_analyze_actions_explain_the_required_input() {
+        assert!(external_action_guidance(UiAction::OpenReplay).contains("lemon run replay <INPUT>"));
+        assert!(
+            external_action_guidance(UiAction::OpenAnalyze).contains("lemon run analyze <INPUT>")
+        );
+    }
+
+    #[test]
+    fn manual_folder_validation_preserves_the_io_error() {
+        let missing =
+            std::env::temp_dir().join(format!("lemon-missing-folder-{}", std::process::id()));
+        let error = tui::FolderAccess::validate_directory(&LocalFolderAccess, &missing)
+            .expect_err("missing directory must fail");
+
+        assert!(error.contains(&missing.display().to_string()));
+        assert!(!error.contains("не существует или недоступен"));
     }
 }

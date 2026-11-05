@@ -14,8 +14,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 pub use experiment_library::{
-    revise_saving, select_session, ActiveConfiguration, HomeChoice, Screen as SessionScreen,
-    Selection,
+    revise_saving, ActiveConfiguration, HomeChoice, Screen as SessionScreen, Selection,
 };
 use history::BandHistory;
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -23,7 +22,7 @@ use settings::{Settings, WaveMode};
 use settings_ui::{Field, FIELDS};
 use std::{
     io::{self, IsTerminal},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
@@ -42,6 +41,7 @@ pub struct UiOptions {
     pub plugin_registry_path: PathBuf,
     pub experiment: Option<ExperimentUi>,
     pub presentation: TerminalPresentation,
+    pub guided: Option<GuidedOptions>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,20 +74,120 @@ pub struct ExperimentUi {
     pub snapshot: Arc<Mutex<experiment::Snapshot>>,
     pub commands: SyncSender<experiment::Control>,
 }
+
+pub enum UiAction {
+    StartGuidedSession { selection: Selection },
+    OpenReplay,
+    OpenAnalyze,
+    OpenPlugins,
+    OpenSettings,
+    Exit,
+}
+
+pub struct UiExit {
+    pub settings: Settings,
+    pub action: UiAction,
+}
+
+#[derive(Clone)]
+pub struct GuidedOptions {
+    pub protocols_directory: PathBuf,
+    pub output_root: PathBuf,
+    pub demo: bool,
+    pub configuration: ActiveConfigurationOwned,
+    pub folder_access: Arc<dyn FolderAccess>,
+}
+
+pub trait FolderAccess: Send + Sync {
+    fn directories(&self, root: &std::path::Path) -> Result<Vec<PathBuf>>;
+    fn create_directory(&self, root: &std::path::Path, name: &str) -> Result<PathBuf>;
+    fn validate_directory(&self, path: &std::path::Path) -> Result<()>;
+}
+
+#[derive(Clone)]
+pub struct ActiveConfigurationOwned {
+    pub file: String,
+    pub source: String,
+    pub ports: Vec<String>,
+    pub channels: Vec<String>,
+    pub sample_rate_hz: f64,
+}
 struct TerminalGuard {
-    presentation: TerminalPresentation,
+    plan: TerminalPlan,
 }
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        restore(self.presentation);
+        restore(self.plan);
     }
 }
-fn restore(presentation: TerminalPresentation) {
-    let _ = terminal::disable_raw_mode();
-    if presentation == TerminalPresentation::Alternate {
+
+fn enter_terminal(plan: TerminalPlan) -> Result<TerminalGuard> {
+    if plan.raw_mode {
+        terminal::enable_raw_mode().map_err(|e| e.to_string())?;
+    }
+    let guard = TerminalGuard { plan };
+    if plan.alternate_screen {
+        execute!(io::stdout(), EnterAlternateScreen).map_err(|e| e.to_string())?;
+    }
+    if plan.hide_cursor {
+        execute!(io::stdout(), cursor::Hide).map_err(|e| e.to_string())?;
+    }
+    Ok(guard)
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+struct PanicHookGuard {
+    previous: Arc<Mutex<Option<PanicHook>>>,
+}
+
+impl PanicHookGuard {
+    fn install(plan: TerminalPlan) -> Self {
+        let previous = Arc::new(Mutex::new(Some(std::panic::take_hook())));
+        let hook_previous = Arc::clone(&previous);
+        std::panic::set_hook(Box::new(move |info| {
+            restore(plan);
+            if let Ok(previous) = hook_previous.lock() {
+                if let Some(previous) = previous.as_ref() {
+                    previous(info);
+                }
+            }
+        }));
+        Self { previous }
+    }
+}
+
+impl Drop for PanicHookGuard {
+    fn drop(&mut self) {
+        // The hook API cannot be changed from a panicking thread. For an
+        // ordinary return and every Result error, replace our hook with the
+        // exact hook that was active before this TUI run.
+        if std::thread::panicking() {
+            return;
+        }
+        let _installed = std::panic::take_hook();
+        if let Ok(mut previous) = self.previous.lock() {
+            if let Some(previous) = previous.take() {
+                std::panic::set_hook(previous);
+            }
+        }
+    }
+}
+
+fn restore(plan: TerminalPlan) {
+    if !plan.restore_on_drop {
+        return;
+    }
+    if plan.raw_mode {
+        let _ = terminal::disable_raw_mode();
+    }
+    if plan.alternate_screen {
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
     }
-    let _ = execute!(io::stdout(), cursor::Show, crossterm::style::ResetColor);
+    if plan.hide_cursor {
+        let _ = execute!(io::stdout(), cursor::Show);
+    }
+    let _ = execute!(io::stdout(), crossterm::style::ResetColor);
 }
 #[derive(Clone)]
 enum EditTarget {
@@ -135,6 +235,62 @@ struct View {
     plugin_registry_path: PathBuf,
     plugin_selection: usize,
     experiment: Option<ExperimentUi>,
+    guided: Option<GuidedState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuidedPage {
+    Home,
+    Program,
+    Saving,
+    FolderPicker,
+    Plugins,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuidedFocus {
+    Library,
+    Session,
+}
+
+struct GuidedState {
+    page: GuidedPage,
+    options: GuidedOptions,
+    entries: Vec<experiment::Entry>,
+    warnings: Vec<String>,
+    queue: experiment::Queue,
+    library_selection: usize,
+    session_selection: usize,
+    focus: GuidedFocus,
+    root: PathBuf,
+    name: String,
+    folder_selection: usize,
+    folder_entries: Vec<PathBuf>,
+    message: String,
+    editing: Option<GuidedEdit>,
+}
+
+impl GuidedState {
+    fn open_folder(&mut self, path: PathBuf) {
+        match self.options.folder_access.directories(&path) {
+            Ok(entries) => {
+                self.root = path;
+                self.folder_entries = entries;
+                self.folder_selection = 0;
+                self.message.clear();
+            }
+            Err(error) => {
+                self.message = format!("Не удалось открыть папку {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+enum GuidedEdit {
+    Name(String),
+    Path(String),
+    FolderName(String),
 }
 impl View {
     fn new(config: &Config, options: UiOptions) -> Self {
@@ -196,6 +352,30 @@ impl View {
             plugin_registry_path,
             plugin_selection: 0,
             experiment: options.experiment,
+            guided: options.guided.map(|guided| GuidedState {
+                page: GuidedPage::Home,
+                root: guided.output_root.clone(),
+                name: if guided.demo {
+                    "demo-session".into()
+                } else {
+                    "eeg-session".into()
+                },
+                entries: experiment::discover(&guided.protocols_directory)
+                    .map(|(entries, _)| entries)
+                    .unwrap_or_default(),
+                warnings: experiment::discover(&guided.protocols_directory)
+                    .map(|(_, warnings)| warnings)
+                    .unwrap_or_default(),
+                options: guided,
+                queue: experiment::Queue::default(),
+                library_selection: 0,
+                session_selection: 0,
+                focus: GuidedFocus::Library,
+                folder_selection: 0,
+                folder_entries: Vec::new(),
+                message: String::new(),
+                editing: None,
+            }),
         }
     }
     fn accept(&mut self, b: Arc<ProcessedSignalBlock>) {
@@ -289,6 +469,223 @@ impl View {
             }
         }
         self.latest = Some(b);
+    }
+
+    fn guided_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+        let state = self.guided.as_mut()?;
+        if let Some(editing) = &mut state.editing {
+            match key.code {
+                KeyCode::Esc => state.editing = None,
+                KeyCode::Enter => {
+                    let value = match state.editing.take()? {
+                        GuidedEdit::Name(value) => {
+                            match experiment::validate_name(&value) {
+                                Ok(()) => state.name = value,
+                                Err(error) => state.message = error,
+                            }
+                            return None;
+                        }
+                        GuidedEdit::Path(value) => value,
+                        GuidedEdit::FolderName(value) => {
+                            match state
+                                .options
+                                .folder_access
+                                .create_directory(&state.root, &value)
+                            {
+                                Ok(path) => {
+                                    state.open_folder(state.root.clone());
+                                    state.message = format!("Папка создана: {}", path.display());
+                                }
+                                Err(error) => state.message = error,
+                            }
+                            return None;
+                        }
+                    };
+                    let path = PathBuf::from(value);
+                    match state.options.folder_access.validate_directory(&path) {
+                        Ok(()) => state.open_folder(path),
+                        Err(error) => {
+                            state.message =
+                                format!("Не удалось выбрать папку {}: {error}", path.display())
+                        }
+                    }
+                }
+                KeyCode::Backspace => match editing {
+                    GuidedEdit::Name(value)
+                    | GuidedEdit::Path(value)
+                    | GuidedEdit::FolderName(value) => {
+                        value.pop();
+                    }
+                },
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => match editing
+                {
+                    GuidedEdit::Name(value)
+                    | GuidedEdit::Path(value)
+                    | GuidedEdit::FolderName(value) => value.push(c),
+                },
+                _ => {}
+            }
+            return None;
+        }
+        match state.page {
+            GuidedPage::Home => match key.code {
+                KeyCode::Up => state.library_selection = state.library_selection.saturating_sub(1),
+                KeyCode::Down => state.library_selection = (state.library_selection + 1).min(4),
+                KeyCode::Enter => match state.library_selection {
+                    0 => state.page = GuidedPage::Program,
+                    1 => return Some(UiAction::OpenReplay),
+                    2 => return Some(UiAction::OpenAnalyze),
+                    3 => {
+                        state.page = GuidedPage::Plugins;
+                        self.page = 6;
+                    }
+                    4 => {
+                        state.page = GuidedPage::Settings;
+                        self.page = 5;
+                    }
+                    _ => {}
+                },
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') => return Some(UiAction::Exit),
+                _ => {}
+            },
+            GuidedPage::Program => match key.code {
+                KeyCode::Tab => {
+                    state.focus = match state.focus {
+                        GuidedFocus::Library => GuidedFocus::Session,
+                        GuidedFocus::Session => GuidedFocus::Library,
+                    }
+                }
+                KeyCode::Up => match state.focus {
+                    GuidedFocus::Library => {
+                        state.library_selection = state.library_selection.saturating_sub(1)
+                    }
+                    GuidedFocus::Session => {
+                        state.session_selection = state.session_selection.saturating_sub(1)
+                    }
+                },
+                KeyCode::Down => match state.focus {
+                    GuidedFocus::Library => {
+                        state.library_selection =
+                            (state.library_selection + 1).min(state.entries.len().saturating_sub(1))
+                    }
+                    GuidedFocus::Session => {
+                        state.session_selection =
+                            (state.session_selection + 1).min(state.queue.len().saturating_sub(1))
+                    }
+                },
+                KeyCode::Enter if state.focus == GuidedFocus::Library => {
+                    if let Some(entry) = state.entries.get(state.library_selection).cloned() {
+                        state.queue.add(entry);
+                        state.message = "Задание добавлено в программу сессии.".into();
+                    }
+                }
+                KeyCode::Delete | KeyCode::Backspace if state.focus == GuidedFocus::Session => {
+                    if !state.queue.is_empty() {
+                        state.queue.remove(state.session_selection);
+                        state.session_selection = state
+                            .session_selection
+                            .min(state.queue.len().saturating_sub(1));
+                        state.message = "Задание удалено из программы сессии.".into();
+                    }
+                }
+                KeyCode::PageUp
+                    if state.focus == GuidedFocus::Session && state.session_selection > 0 =>
+                {
+                    state
+                        .queue
+                        .move_item(state.session_selection, state.session_selection - 1);
+                    state.session_selection -= 1;
+                }
+                KeyCode::PageDown
+                    if state.focus == GuidedFocus::Session
+                        && state.session_selection + 1 < state.queue.len() =>
+                {
+                    state
+                        .queue
+                        .move_item(state.session_selection, state.session_selection + 1);
+                    state.session_selection += 1;
+                }
+                KeyCode::Right => {
+                    if state.queue.is_empty() {
+                        state.message = "Добавьте хотя бы одно задание, чтобы продолжить.".into();
+                    } else {
+                        state.page = GuidedPage::Saving;
+                        state.message.clear();
+                    }
+                }
+                KeyCode::Esc | KeyCode::Left => state.page = GuidedPage::Home,
+                _ => {}
+            },
+            GuidedPage::Saving => match key.code {
+                KeyCode::Char('f' | 'F') => {
+                    state.page = GuidedPage::FolderPicker;
+                    state.open_folder(state.root.clone());
+                }
+                KeyCode::Char('n' | 'N') => {
+                    state.editing = Some(GuidedEdit::Name(state.name.clone()))
+                }
+                KeyCode::Enter => match experiment::verify_output(&state.root, &state.name) {
+                    Ok((root, conflict)) => {
+                        state.root = root.parent().unwrap_or(&root).to_path_buf();
+                        state.message = if conflict {
+                            format!("Папка доступна. Будет создано: {}", root.display())
+                        } else {
+                            "Папка доступна для записи.".into()
+                        };
+                        return Some(UiAction::StartGuidedSession {
+                            selection: Selection {
+                                queue: std::mem::take(&mut state.queue),
+                                root: state.root.clone(),
+                                name: state.name.clone(),
+                            },
+                        });
+                    }
+                    Err(error) => state.message = error,
+                },
+                KeyCode::Esc | KeyCode::Left => state.page = GuidedPage::Program,
+                _ => {}
+            },
+            GuidedPage::FolderPicker => match key.code {
+                KeyCode::Up => state.folder_selection = state.folder_selection.saturating_sub(1),
+                KeyCode::Down => {
+                    state.folder_selection = (state.folder_selection + 1)
+                        .min(state.folder_entries.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if let Some(path) = state.folder_entries.get(state.folder_selection).cloned() {
+                        state.open_folder(path);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(parent) = state.root.parent().map(Path::to_path_buf) {
+                        state.open_folder(parent);
+                    }
+                }
+                KeyCode::Char('c' | 'C') => {
+                    state.editing = Some(GuidedEdit::FolderName(String::new()));
+                }
+                KeyCode::Char('p' | 'P') => {
+                    state.editing = Some(GuidedEdit::Path(state.root.display().to_string()))
+                }
+                KeyCode::Char('s' | 'S') => state.page = GuidedPage::Saving,
+                KeyCode::Esc => state.page = GuidedPage::Saving,
+                _ => {}
+            },
+            GuidedPage::Plugins | GuidedPage::Settings => {}
+        }
+        None
+    }
+
+    fn guided_dashboard(&self) -> bool {
+        self.guided
+            .as_ref()
+            .is_some_and(|guided| matches!(guided.page, GuidedPage::Plugins | GuidedPage::Settings))
+    }
+
+    fn leave_guided_dashboard(&mut self) {
+        if let Some(guided) = &mut self.guided {
+            guided.page = GuidedPage::Home;
+        }
     }
     fn selected(&self, i: usize) -> bool {
         self.settings.waveform.channels == 0 || self.settings.waveform.channels == i + 1
@@ -764,22 +1161,13 @@ pub fn run(
     status: Arc<Mutex<RuntimeStatus>>,
     stop: Arc<AtomicBool>,
     options: UiOptions,
-) -> Result<Settings> {
+) -> Result<UiExit> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return Err("TUI requires a terminal; use lemon demo --headless --duration 10".into());
     }
-    let presentation = options.presentation;
-    let old_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore(presentation);
-        old_hook(info);
-    }));
-    terminal::enable_raw_mode().map_err(|e| e.to_string())?;
-    let _guard = TerminalGuard { presentation };
-    if presentation == TerminalPresentation::Alternate {
-        execute!(io::stdout(), EnterAlternateScreen).map_err(|e| e.to_string())?;
-    }
-    execute!(io::stdout(), cursor::Hide).map_err(|e| e.to_string())?;
+    let plan = options.presentation.plan();
+    let _panic_hook_guard = PanicHookGuard::install(plan);
+    let _terminal_guard = enter_terminal(plan)?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
     let interrupt = options.interrupt.clone();
@@ -790,15 +1178,17 @@ pub fn run(
         .is_some_and(|ui| ui.managed_session);
     let mut redraw = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        if view.experiment.as_ref().is_some_and(|ui| {
-            ui.managed_session
-                && matches!(
-                    ui.snapshot.lock().unwrap_or_else(|p| p.into_inner()).status,
-                    experiment::Status::Completed
-                        | experiment::Status::Cancelled
-                        | experiment::Status::Failed
-                )
-        }) {
+        if view.guided.is_none()
+            && view.experiment.as_ref().is_some_and(|ui| {
+                ui.managed_session
+                    && matches!(
+                        ui.snapshot.lock().unwrap_or_else(|p| p.into_inner()).status,
+                        experiment::Status::Completed
+                            | experiment::Status::Cancelled
+                            | experiment::Status::Failed
+                    )
+            })
+        {
             break;
         }
         for _ in 0..128 {
@@ -835,21 +1225,177 @@ pub fn run(
         }
         if event::poll(Duration::from_millis(10)).map_err(|e| e.to_string())? {
             if let TerminalEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
-                if view.key(key, &snapshot, &commands, config) {
+                let action = if view.guided_dashboard() && matches!(key.code, KeyCode::Esc) {
+                    view.leave_guided_dashboard();
+                    None
+                } else if view.guided_dashboard() {
+                    if view.key(key, &snapshot, &commands, config) {
+                        Some(UiAction::Exit)
+                    } else {
+                        None
+                    }
+                } else if view.guided.is_some() {
+                    view.guided_key(key)
+                } else if view.key(key, &snapshot, &commands, config) {
+                    Some(UiAction::Exit)
+                } else {
+                    None
+                };
+                if let Some(action) = action {
                     if !managed_session {
                         stop.store(true, Ordering::Relaxed);
                     }
-                    break;
+                    return Ok(UiExit {
+                        settings: view.settings,
+                        action,
+                    });
                 }
             }
         }
     }
-    Ok(view.settings)
+    Ok(UiExit {
+        settings: view.settings,
+        action: UiAction::Exit,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static PANIC_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DeniedFolderAccess;
+
+    impl FolderAccess for DeniedFolderAccess {
+        fn directories(&self, _root: &Path) -> Result<Vec<PathBuf>> {
+            Err("permission denied".into())
+        }
+
+        fn create_directory(&self, _root: &Path, _name: &str) -> Result<PathBuf> {
+            Err("permission denied".into())
+        }
+
+        fn validate_directory(&self, _path: &Path) -> Result<()> {
+            Err("permission denied".into())
+        }
+    }
+
+    struct RecordingFolderAccess {
+        created: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl FolderAccess for RecordingFolderAccess {
+        fn directories(&self, _root: &Path) -> Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+
+        fn create_directory(&self, root: &Path, name: &str) -> Result<PathBuf> {
+            experiment::validate_name(name)?;
+            let path = root.join(name);
+            self.created
+                .lock()
+                .map_err(|_| "created paths poisoned".to_string())?
+                .push(path.clone());
+            Ok(path)
+        }
+
+        fn validate_directory(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn folder_access_error_remains_visible_and_preserves_current_folder() {
+        let original = PathBuf::from("/previous");
+        let existing_entry = original.join("child");
+        let mut state = GuidedState {
+            page: GuidedPage::FolderPicker,
+            options: GuidedOptions {
+                protocols_directory: PathBuf::from("unused"),
+                output_root: original.clone(),
+                demo: false,
+                configuration: ActiveConfigurationOwned {
+                    file: "config.json".into(),
+                    source: "serial".into(),
+                    ports: vec![],
+                    channels: vec![],
+                    sample_rate_hz: 250.0,
+                },
+                folder_access: Arc::new(DeniedFolderAccess),
+            },
+            entries: vec![],
+            warnings: vec![],
+            queue: experiment::Queue::default(),
+            library_selection: 0,
+            session_selection: 0,
+            focus: GuidedFocus::Library,
+            root: original.clone(),
+            name: "session".into(),
+            folder_selection: 0,
+            folder_entries: vec![existing_entry.clone()],
+            message: String::new(),
+            editing: None,
+        };
+
+        state.open_folder(PathBuf::from("/denied"));
+
+        assert_eq!(state.root, original);
+        assert_eq!(state.folder_entries, vec![existing_entry]);
+        assert!(state.message.contains("/denied"));
+        assert!(state.message.contains("permission denied"));
+    }
+
+    #[test]
+    fn folder_creation_uses_modal_name_instead_of_generated_name() {
+        let created = Arc::new(Mutex::new(Vec::new()));
+        let root = PathBuf::from("/recordings");
+        let mut view = View::new(
+            &Config::default(),
+            UiOptions {
+                settings: Settings::default(),
+                settings_path: PathBuf::from("unused-settings.json"),
+                interrupt: Arc::new(AtomicBool::new(false)),
+                data_directory_locked: false,
+                experiment_directory: "unused".into(),
+                experiment_session_name: "session".into(),
+                plugin_registry_path: PathBuf::from("unused-plugins.json"),
+                experiment: None,
+                presentation: TerminalPresentation::Inline,
+                guided: Some(GuidedOptions {
+                    protocols_directory: PathBuf::from("unused-protocols"),
+                    output_root: root.clone(),
+                    demo: true,
+                    configuration: ActiveConfigurationOwned {
+                        file: "config.json".into(),
+                        source: "synthetic".into(),
+                        ports: vec![],
+                        channels: vec!["A0".into()],
+                        sample_rate_hz: 250.0,
+                    },
+                    folder_access: Arc::new(RecordingFolderAccess {
+                        created: Arc::clone(&created),
+                    }),
+                }),
+            },
+        );
+        let state = view.guided.as_mut().expect("guided state");
+        state.page = GuidedPage::FolderPicker;
+        state.editing = Some(GuidedEdit::FolderName("participant-01".into()));
+
+        view.guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(
+            *created.lock().expect("created paths"),
+            vec![root.join("participant-01")]
+        );
+        assert!(view
+            .guided
+            .as_ref()
+            .expect("guided state")
+            .message
+            .contains("participant-01"));
+    }
 
     #[test]
     fn terminal_plans_distinguish_inline_alternate_and_cleanup() {
@@ -872,6 +1418,40 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn panic_hook_guard_restores_previous_hook() {
+        let _serial = PANIC_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let original = std::panic::take_hook();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        std::panic::set_hook(Box::new(move |_| {
+            hook_calls.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let plan = TerminalPlan {
+            raw_mode: false,
+            hide_cursor: false,
+            alternate_screen: false,
+            restore_on_drop: false,
+        };
+        let guard = PanicHookGuard::install(plan);
+        let installed_state = Arc::downgrade(&guard.previous);
+        drop(guard);
+        let installed_hook_was_removed = installed_state.upgrade().is_none();
+        let panic_was_caught = std::panic::catch_unwind(|| panic!("hook probe")).is_err();
+
+        let restored_hook = std::panic::take_hook();
+        std::panic::set_hook(original);
+        drop(restored_hook);
+
+        assert!(installed_hook_was_removed);
+        assert!(panic_was_caught);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
     fn view() -> View {
         View::new(
             &Config::default(),
@@ -885,6 +1465,7 @@ mod tests {
                 plugin_registry_path: PathBuf::from("unused-plugins.json"),
                 experiment: None,
                 presentation: TerminalPresentation::Alternate,
+                guided: None,
             },
         )
     }
@@ -1154,6 +1735,7 @@ mod tests {
                 plugin_registry_path: registry,
                 experiment: None,
                 presentation: TerminalPresentation::Alternate,
+                guided: None,
             },
         );
         assert_eq!(v.plugins.len(), 1);

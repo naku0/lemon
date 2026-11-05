@@ -122,6 +122,10 @@ pub(super) fn draw(
         Block::default().style(Style::default().fg(p.text).bg(p.background)),
         area,
     );
+    if v.guided.is_some() && !v.guided_dashboard() {
+        guided_screen(f, area, v);
+        return;
+    }
     if v.page == 7 && v.experiment.is_some() {
         experiment_screen(f, area, v, status);
         if v.overlay.is_some() {
@@ -287,6 +291,152 @@ pub(super) fn draw(
         overlay(f, v, status, config, &p);
     }
     ascii(f, v);
+}
+
+fn guided_screen(f: &mut Frame, area: Rect, v: &View) {
+    let Some(g) = &v.guided else { return };
+    let p = v.settings.appearance.palette();
+    let header = match g.page {
+        super::GuidedPage::Home => "Главный экран",
+        super::GuidedPage::Program => "Шаг 1 из 4 · Программа сессии",
+        super::GuidedPage::Saving => "Шаг 2 из 4 · Сохранение",
+        super::GuidedPage::FolderPicker => "Шаг 2 из 4 · Выбор папки",
+        super::GuidedPage::Plugins | super::GuidedPage::Settings => return,
+    };
+    let parts = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(4),
+        Constraint::Length(4),
+    ])
+    .split(area);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" LEMON", Style::default().fg(p.accent).bold()),
+            Span::raw(" · EEG-сессии"),
+        ]))
+        .style(Style::default().fg(p.text).bg(p.background)),
+        parts[0],
+    );
+    let body = match g.page {
+        super::GuidedPage::Home => {
+            let c = &g.options.configuration;
+            let mut text = format!("Что вы хотите сделать?\n\nАктивная конфигурация\n  Файл: {}\n  Источник: {}\n  Порты: {}\n  Каналы: {}\n  Номинальная частота: {:.3} Гц\n\n", c.file, c.source, if c.ports.is_empty() { "не указаны".into() } else { c.ports.join(", ") }, if c.channels.is_empty() { "не указаны".into() } else { c.channels.join(", ") }, c.sample_rate_hz);
+            for (i, item) in ["Провести новую сессию", "Открыть или воспроизвести запись", "Анализировать запись", "Плагины", "Настройки"].iter().enumerate() { text.push_str(&format!("{} {}\n", if g.library_selection == i { "▶" } else { " " }, item)); }
+            text
+        }
+        super::GuidedPage::Program => {
+            let mut left = String::from("Библиотека готовых заданий\n\n");
+            if !g.warnings.is_empty() {
+                left.push_str(&format!("Предупреждение: {}\n\n", g.warnings.join("; ")));
+            }
+            for (i, entry) in g.entries.iter().enumerate() { left.push_str(&format!("{} {}\n  {} подходов · {:.1} мин\n", if g.focus == super::GuidedFocus::Library && g.library_selection == i { "▶" } else { " " }, entry.protocol().display_name, entry.trial_count(), entry.estimated_seconds() / 60.)); }
+            let mut right = String::from("В этой сессии\n\n");
+            for (i, entry) in g.queue.entries().iter().enumerate() { right.push_str(&format!("{} {}. {}\n", if g.focus == super::GuidedFocus::Session && g.session_selection == i { "▶" } else { " " }, i + 1, entry.protocol().display_name)); }
+            let (trials, seconds) = g.queue.totals();
+            right.push_str(&format!("\nИтого: {} заданий · {} подходов · {:.1} мин", g.queue.len(), trials, seconds / 60.));
+            guided_panels(f, parts[1], header, &left, &right, v);
+            let help = if g.queue.is_empty() {
+                "[Tab] Область  [Enter] Добавить  [Delete] Удалить  [PgUp/PgDn] Порядок\nПродолжить пока нельзя: добавьте хотя бы одно задание.  [Esc] Назад"
+            } else {
+                "[Tab] Область  [Enter] Добавить  [Delete] Удалить  [PgUp/PgDn] Порядок\n[→] Продолжить к сохранению  [Esc] Назад"
+            };
+            f.render_widget(
+                Paragraph::new(format!("{help}\n{}", g.message))
+                    .style(Style::default().fg(p.muted).bg(p.background))
+                    .wrap(Wrap { trim: false }),
+                parts[2],
+            );
+            return;
+        }
+        super::GuidedPage::Saving => format!("Корневая папка\n  {}\n\nИмя сессии\n  {}\n\nИтоговый путь\n  {}\n\nВнутри будут session.json и отдельные каталоги заданий.\n\n{}", g.root.display(), g.name, experiment::planned_session_path(&g.root, &g.name).map(|(path, _)| path.display().to_string()).unwrap_or_else(|_| "путь не прошёл проверку".into()), g.message),
+        super::GuidedPage::FolderPicker => {
+            let mut text = format!("Текущий каталог\n{}\n\n", g.root.display());
+            for (i, path) in g.folder_entries.iter().enumerate() { text.push_str(&format!("{}{} {}\n", if i + 1 == g.folder_entries.len() { "└─" } else { "├─" }, if g.folder_selection == i { "▶" } else { " " }, path.file_name().unwrap_or_default().to_string_lossy())); }
+            text.push_str(&format!("\n{}", g.message));
+            text
+        }
+        super::GuidedPage::Plugins | super::GuidedPage::Settings => return,
+    };
+    f.render_widget(
+        Paragraph::new(body).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .title(header)
+                .border_style(Style::default().fg(p.muted))
+                .style(Style::default().fg(p.text).bg(p.background)),
+        ),
+        parts[1],
+    );
+    let help = match g.page { super::GuidedPage::Home => "[↑/↓] Выбрать  [Enter] Открыть  [Esc] Выйти", super::GuidedPage::Program => "[Tab] Область  [Enter] Добавить  [Delete] Удалить  [PgUp/PgDn] Порядок  [→] К сохранению  [Esc] Назад", super::GuidedPage::Saving => "[F] Выбрать папку  [N] Имя сессии  [Enter] Проверить и продолжить  [←] Назад", super::GuidedPage::FolderPicker => "[↑/↓] Выбрать  [Enter] Открыть  [Backspace] Вверх  [P] Ввести путь  [C] Создать  [S] Выбрать  [Esc] Назад", super::GuidedPage::Plugins | super::GuidedPage::Settings => return };
+    f.render_widget(
+        Paragraph::new(format!("{}\n{}", help, g.message))
+            .style(Style::default().fg(p.muted).bg(p.background))
+            .wrap(Wrap { trim: false }),
+        parts[2],
+    );
+    if let Some(editing) = &g.editing {
+        guided_edit_overlay(f, area, editing, &p);
+    }
+}
+
+fn guided_edit_overlay(f: &mut Frame, area: Rect, editing: &super::GuidedEdit, palette: &Palette) {
+    let (title, value, hint) = match editing {
+        super::GuidedEdit::Name(value) => ("Имя сессии", value, "Введите безопасное имя"),
+        super::GuidedEdit::Path(value) => ("Путь к папке", value, "Введите существующий каталог"),
+        super::GuidedEdit::FolderName(value) => ("Создать папку", value, "Введите имя новой папки"),
+    };
+    let width = area.width.saturating_sub(4).min(72);
+    let height = 8.min(area.height.saturating_sub(2));
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(format!(
+            "{hint}\n\n{value}_\n\n[Enter] Подтвердить  [Esc] Отмена"
+        ))
+        .wrap(Wrap { trim: false })
+        .style(Style::default().fg(palette.text).bg(palette.background))
+        .block(
+            Block::bordered()
+                .title(title)
+                .border_style(Style::default().fg(palette.accent)),
+        ),
+        rect,
+    );
+}
+
+fn guided_panels(f: &mut Frame, area: Rect, title: &str, left: &str, right: &str, v: &View) {
+    let p = v.settings.appearance.palette();
+    let left = format!("{title}\n\n{left}");
+    let chunks = if area.width >= 90 {
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area)
+    } else {
+        Layout::vertical([
+            Constraint::Length((area.height / 2).max(4)),
+            Constraint::Min(4),
+        ])
+        .split(area)
+    };
+    f.render_widget(
+        Paragraph::new(left).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .title(format!("{title} · Библиотека"))
+                .border_style(Style::default().fg(p.muted)),
+        ),
+        chunks[0],
+    );
+    f.render_widget(
+        Paragraph::new(right).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .title("В этой сессии")
+                .border_style(Style::default().fg(p.muted)),
+        ),
+        chunks[1],
+    );
+    let _ = title;
 }
 fn sources(
     f: &mut Frame,
@@ -1306,6 +1456,7 @@ mod tests {
                     commands,
                 }),
                 presentation: crate::TerminalPresentation::Alternate,
+                guided: None,
             },
         );
         assert_eq!(v.page, 7);
@@ -1350,6 +1501,7 @@ mod tests {
                 plugin_registry_path: std::path::PathBuf::from("unused-plugins.json"),
                 experiment: None,
                 presentation: crate::TerminalPresentation::Alternate,
+                guided: None,
             },
         );
         v.page = 5;
@@ -1400,6 +1552,7 @@ mod tests {
                 plugin_registry_path: std::path::PathBuf::from("unused-plugins.json"),
                 experiment: None,
                 presentation: crate::TerminalPresentation::Alternate,
+                guided: None,
             },
         );
         for (w, h) in [(160, 42), (80, 24), (40, 10)] {
@@ -1438,6 +1591,7 @@ mod tests {
                 plugin_registry_path: std::path::PathBuf::from("unused-plugins.json"),
                 experiment: None,
                 presentation: crate::TerminalPresentation::Alternate,
+                guided: None,
             },
         );
         for i in 0..2 {
