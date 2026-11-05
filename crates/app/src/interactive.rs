@@ -12,7 +12,7 @@ use std::{
 };
 use tui::{
     settings::Settings, ActiveConfiguration, HomeChoice, KeyCode, Selection, SessionScreen,
-    UiOptions,
+    TerminalPresentation, UiOptions,
 };
 
 fn protocols(directory: Option<PathBuf>, settings_path: &Path) -> Result<PathBuf> {
@@ -95,8 +95,9 @@ fn preflight(
     runtime: &mut Runtime,
     config: &Config,
     warnings: &mut Vec<String>,
+    settings: &Settings,
 ) -> Result<PreflightDecision> {
-    let mut screen = SessionScreen::open()?;
+    let mut screen = SessionScreen::open(settings)?;
     let started = Instant::now();
     let mut first = None;
     let mut count = 0u64;
@@ -251,6 +252,7 @@ pub fn run(
             Path::new(&config.recording_dir),
             config.source.mode == "synthetic",
             &active,
+            &settings,
         )? {
             HomeChoice::Quit => return Ok(()),
             HomeChoice::Replay(path) => run_child(&["run", "replay"], Some(&path), None)?,
@@ -276,14 +278,14 @@ fn conduct(
     loop {
         let mut runtime = Runtime::start(config.clone(), source::open(&config.source)?, false)?;
         preflight_warnings.clear();
-        let decision = preflight(&mut runtime, &config, &mut preflight_warnings);
+        let decision = preflight(&mut runtime, &config, &mut preflight_warnings, &settings);
         let shutdown = runtime.shutdown();
         let decision = decision?;
         shutdown?;
         if decision == PreflightDecision::Start {
             break;
         }
-        let Some(updated) = tui::revise_saving(selection)? else {
+        let Some(updated) = tui::revise_saving(selection, &settings)? else {
             return Ok(());
         };
         selection = updated;
@@ -312,7 +314,7 @@ fn conduct(
                 break;
             }
             if index + 1 < selection.queue.len() {
-                let mut screen = SessionScreen::open()?;
+                let mut screen = SessionScreen::open(&settings)?;
                 let next = selection.queue.entry(index + 1).expect("next queue entry");
                 let body=format!("{}\nСтатус: {:?}\nСохранены завершённые подходы: {} / {}\nНезавершённые: {}\nЗапись закрыта и сохранена: {}\n\nСледующий: {}",item.name(),item.status(),item.completed_trials(),item.total_trials(),item.total_trials().saturating_sub(item.completed_trials()),session_dir.join(item.relative_path()).display(),next.protocol().display_name);
                 let proceed = loop {
@@ -335,7 +337,7 @@ fn conduct(
     })();
     session.finish(&session_dir)?;
     result?;
-    let mut screen = SessionScreen::open()?;
+    let mut screen = SessionScreen::open(&settings)?;
     let mut selected = 0usize;
     let mut message = String::new();
     loop {
@@ -391,7 +393,7 @@ fn conduct(
                 }
                 let result = command.status();
                 message = format!("{mode}: {result:?}");
-                screen = SessionScreen::open()?;
+                screen = SessionScreen::open(&settings)?;
             }
             _ => {}
         }
@@ -445,6 +447,7 @@ fn auxiliary(
             experiment_session_name: config.session.name.clone(),
             plugin_registry_path: plugins::default_registry_path().map_err(|e| e.to_string())?,
             experiment: None,
+            presentation: TerminalPresentation::Inline,
         },
     );
     let shutdown = runtime.shutdown();
@@ -538,6 +541,7 @@ fn execute(
                 plugin_registry_path: plugins::default_registry_path()
                     .map_err(|e| e.to_string())?,
                 experiment: Some(ui),
+                presentation: TerminalPresentation::Inline,
             },
         );
         let _ = control.send(experiment::Control::Cancel(

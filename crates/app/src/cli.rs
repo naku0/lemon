@@ -491,6 +491,21 @@ impl Cli {
     }
 }
 
+/// Select terminal presentation from the normalized user action. Configuration
+/// changes acquisition/DSP only and never changes this policy.
+pub fn terminal_presentation(cli: &Cli) -> Option<tui::TerminalPresentation> {
+    if cli.headless {
+        return None;
+    }
+    match cli.command.as_ref()? {
+        Action::Interactive { .. } => Some(tui::TerminalPresentation::Inline),
+        Action::Demo | Action::Live { .. } | Action::Replay { .. } | Action::Experiment { .. } => {
+            Some(tui::TerminalPresentation::Alternate)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ExperimentAction {
     /// Record EEG while executing a validated phase/trial plan
@@ -940,6 +955,47 @@ mod plugin_cli_tests {
             "{:?}|{:?}|{:?}|{}|{:?}|{}",
             cli.command, cli.config, cli.channels, cli.record, cli.duration, cli.headless
         )
+    }
+
+    fn presentation(args: &[&str]) -> Option<tui::TerminalPresentation> {
+        let mut cli = Cli::try_parse_from(args).expect("CLI");
+        cli.normalize_run();
+        terminal_presentation(&cli)
+    }
+
+    #[test]
+    fn terminal_presentation_follows_normalized_action_not_config() {
+        assert_eq!(
+            presentation(&["lemon", "run", "interactive"]),
+            Some(tui::TerminalPresentation::Inline)
+        );
+        assert_eq!(
+            presentation(&["lemon", "run", "interactive", "--config", "custom.json",]),
+            Some(tui::TerminalPresentation::Inline)
+        );
+        for args in [
+            vec!["lemon", "run", "demo"],
+            vec!["lemon", "run", "live", "--port", "serial"],
+            vec!["lemon", "run", "replay", "recording"],
+            vec![
+                "lemon",
+                "run",
+                "experiment",
+                "--protocol",
+                "protocol.json",
+                "--demo",
+            ],
+        ] {
+            assert_eq!(
+                presentation(&args),
+                Some(tui::TerminalPresentation::Alternate)
+            );
+        }
+        assert_eq!(presentation(&["lemon", "run", "demo", "--headless"]), None);
+        assert_eq!(
+            presentation(&["lemon", "run", "analyze", "recording"]),
+            None
+        );
     }
     #[test]
     fn parses_registry_commands() {

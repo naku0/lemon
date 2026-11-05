@@ -50,8 +50,17 @@ CLI остаётся тонким адаптером `RunAction::Study`.
 проверкой итогового sidecar, переносом каталога записи и атомарным session manifest.
 `app` передаёт ему единый `ExecutionOutcome` и не редактирует `SessionItem` напрямую.
 `experiment::semantic` нормализует v2 в совместимый trial plan.
-`tui::experiment_library` отвечает за библиотеку и браузер папок;
-`app::interactive` координирует preflight, отдельные runtime/записи и переходы
-между экспериментами. Основной экран задания отделён от диагностических графиков.
+`tui::experiment_library` отвечает за библиотеку и браузер папок через themed session
+surface: он получает активные `Settings`, использует ту же палитру, что и основной
+TUI, и не переключает alternate screen самостоятельно. Пока это адаптер с собственным
+polling loop; перенос его состояний в общий `tui::View` и единый event loop остаётся
+следующим этапом рефакторинга. `app::interactive` координирует preflight, отдельные
+runtime/записи и переходы между экспериментами; этот слой не владеет session storage.
+Основной экран задания отделён от диагностических графиков.
+
+Terminal lifecycle задаётся явной политикой `TerminalPresentation`: guided-запуск
+использует `Inline`, обычные dashboard и direct experiment — `Alternate`, headless и
+offline-команды не создают TUI. `--config` меняет acquisition/DSP, но не presentation.
+Оба TUI-режима используют RAII cleanup для raw mode, cursor и terminal styling.
 
 Общий `processing::windows` формирует принятие и исключение кандидатов для `analysis` и Mu-плагина. Буфер ограничен одним окном; незавершённый хвост выдаётся один раз. Сброс непрерывности очищает опорное Raw, а сброс после Outlier/Saturation сохраняет его. Новая семантика отмечена DSP v3 / windowing v1 без изменения файлового формата AnalysisBundle v2.

@@ -16,7 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tui::{settings::Settings, UiOptions};
+use tui::{settings::Settings, TerminalPresentation, UiOptions};
 
 mod config_commands;
 mod experiment_controller;
@@ -610,6 +610,8 @@ fn run() -> Result<()> {
                     plugin_registry_path: plugins::default_registry_path()
                         .map_err(|e| e.to_string())?,
                     experiment: experiment_ui,
+                    presentation: cli::terminal_presentation(&cli)
+                        .unwrap_or(TerminalPresentation::Alternate),
                 },
             ) {
                 Ok(updated) => {

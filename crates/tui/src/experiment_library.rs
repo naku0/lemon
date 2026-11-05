@@ -1,19 +1,17 @@
 //! Interactive protocol selection and filesystem navigation. No acquisition here.
-use crate::TerminalGuard;
+use crate::{settings::Palette, settings::Settings, TerminalGuard, TerminalPresentation};
 use core_types::Result;
 use crossterm::{
-    cursor,
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{self, EnterAlternateScreen},
+    terminal,
 };
 use experiment::{discover, Queue};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
-    style::{Color, Style, Stylize},
+    style::{Style, Stylize},
     widgets::{Block, Borders, Paragraph, Wrap},
-    Terminal,
+    Frame, Terminal,
 };
 use std::{
     io::{self, IsTerminal},
@@ -23,7 +21,8 @@ use std::{
 
 pub struct Screen {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
-    _guard: TerminalGuard,
+    palette: Palette,
+    _terminal_lifecycle: TerminalGuard,
 }
 impl Screen {
     fn visible_items(&self) -> usize {
@@ -31,50 +30,25 @@ impl Screen {
             (size.height.saturating_sub(12) as usize / 3).clamp(1, 8)
         })
     }
-    pub fn open() -> Result<Self> {
+    pub fn open(settings: &Settings) -> Result<Self> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("Интерактивный запуск требует терминала. Для автоматизации используйте run experiment --headless.".into());
         }
         terminal::enable_raw_mode().map_err(|e| e.to_string())?;
-        let guard = TerminalGuard;
-        execute!(io::stdout(), EnterAlternateScreen, cursor::Hide).map_err(|e| e.to_string())?;
+        let terminal_lifecycle = TerminalGuard {
+            presentation: TerminalPresentation::Inline,
+        };
         let terminal =
             Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
         Ok(Self {
             terminal,
-            _guard: guard,
+            palette: settings.appearance.palette(),
+            _terminal_lifecycle: terminal_lifecycle,
         })
     }
     pub fn show(&mut self, title: &str, body: &str, help: &str) -> Result<Option<KeyCode>> {
         self.terminal
-            .draw(|f| {
-                let areas = Layout::vertical([
-                    Constraint::Length(2),
-                    Constraint::Min(1),
-                    Constraint::Length(if f.area().width < 80 { 5 } else { 3 }),
-                ])
-                .split(f.area());
-                f.render_widget(
-                    Paragraph::new(" LEMON · EEG-сессии")
-                        .style(Style::default().fg(Color::Cyan).bold()),
-                    areas[0],
-                );
-                f.render_widget(
-                    Paragraph::new(body).wrap(Wrap { trim: false }).block(
-                        Block::default()
-                            .title(title)
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::DarkGray)),
-                    ),
-                    areas[1],
-                );
-                f.render_widget(
-                    Paragraph::new(help)
-                        .wrap(Wrap { trim: false })
-                        .style(Style::default().fg(Color::Gray)),
-                    areas[2],
-                );
-            })
+            .draw(|frame| draw_session_surface(frame, &self.palette, title, body, help))
             .map_err(|e| e.to_string())?;
         if event::poll(Duration::from_millis(50)).map_err(|e| e.to_string())? {
             if let Event::Key(k) = event::read().map_err(|e| e.to_string())? {
@@ -153,6 +127,44 @@ impl Screen {
             }
         }
     }
+}
+
+fn draw_session_surface(frame: &mut Frame, palette: &Palette, title: &str, body: &str, help: &str) {
+    frame.render_widget(
+        Block::default().style(Style::default().fg(palette.text).bg(palette.background)),
+        frame.area(),
+    );
+    let areas = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(if frame.area().width < 80 { 5 } else { 3 }),
+    ])
+    .split(frame.area());
+    frame.render_widget(
+        Paragraph::new(" LEMON · EEG-сессии").style(
+            Style::default()
+                .fg(palette.accent)
+                .bg(palette.background)
+                .bold(),
+        ),
+        areas[0],
+    );
+    frame.render_widget(
+        Paragraph::new(body).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .style(Style::default().fg(palette.text).bg(palette.background))
+                .border_style(Style::default().fg(palette.muted)),
+        ),
+        areas[1],
+    );
+    frame.render_widget(
+        Paragraph::new(help)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(palette.muted).bg(palette.background)),
+        areas[2],
+    );
 }
 
 pub struct Selection {
@@ -276,8 +288,9 @@ pub fn select_session(
     root: &Path,
     demo: bool,
     active: &ActiveConfiguration<'_>,
+    settings: &Settings,
 ) -> Result<HomeChoice> {
-    let mut screen = Screen::open()?;
+    let mut screen = Screen::open(settings)?;
     if let Some(choice) = choose_home(&mut screen, active)? {
         return Ok(choice);
     }
@@ -443,8 +456,8 @@ fn route_home_action(screen: &mut Screen, action: usize) -> Result<Option<HomeCh
     Ok(None)
 }
 
-pub fn revise_saving(mut selection: Selection) -> Result<Option<Selection>> {
-    let mut screen = Screen::open()?;
+pub fn revise_saving(mut selection: Selection, settings: &Settings) -> Result<Option<Selection>> {
+    let mut screen = Screen::open(settings)?;
     let mut message =
         "Параметры сессии сохранены. Измените их или повторите проверку оборудования.".to_string();
     loop {
@@ -501,6 +514,35 @@ fn show_details(screen: &mut Screen, entry: &experiment::Entry) -> Result<()> {
 #[cfg(test)]
 mod wizard_tests {
     use super::*;
+
+    #[test]
+    fn session_surface_renders_each_configured_theme() {
+        use ratatui::backend::TestBackend;
+
+        for theme in [
+            crate::settings::Theme::Dark,
+            crate::settings::Theme::Light,
+            crate::settings::Theme::HighContrast,
+            crate::settings::Theme::Monochrome,
+        ] {
+            let mut settings = Settings::default();
+            settings.appearance.theme = theme;
+            let palette = settings.appearance.palette();
+            let mut terminal = Terminal::new(TestBackend::new(90, 16)).expect("terminal");
+            terminal
+                .draw(|frame| {
+                    draw_session_surface(frame, &palette, "Экран", "Основной текст", "Подсказка")
+                })
+                .expect("render session surface");
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(89, 15)].bg, palette.background, "{theme:?}");
+            assert_eq!(buffer[(1, 0)].fg, palette.accent, "{theme:?}");
+            assert_eq!(buffer[(0, 2)].fg, palette.muted, "{theme:?}");
+            assert_eq!(buffer[(1, 3)].fg, palette.text, "{theme:?}");
+            assert_eq!(buffer[(0, 13)].fg, palette.muted, "{theme:?}");
+        }
+    }
+
     #[test]
     fn cannot_continue_without_task_and_back_preserves_state() {
         let mut wizard = Wizard::new(Path::new("recordings"), false);

@@ -1305,6 +1305,7 @@ mod tests {
                     snapshot: snapshot.clone(),
                     commands,
                 }),
+                presentation: crate::TerminalPresentation::Alternate,
             },
         );
         assert_eq!(v.page, 7);
@@ -1348,6 +1349,7 @@ mod tests {
                 experiment_session_name: c.session.name.clone(),
                 plugin_registry_path: std::path::PathBuf::from("unused-plugins.json"),
                 experiment: None,
+                presentation: crate::TerminalPresentation::Alternate,
             },
         );
         v.page = 5;
@@ -1397,6 +1399,7 @@ mod tests {
                 experiment_session_name: c.session.name.clone(),
                 plugin_registry_path: std::path::PathBuf::from("unused-plugins.json"),
                 experiment: None,
+                presentation: crate::TerminalPresentation::Alternate,
             },
         );
         for (w, h) in [(160, 42), (80, 24), (40, 10)] {
@@ -1434,6 +1437,7 @@ mod tests {
                 experiment_session_name: c.session.name.clone(),
                 plugin_registry_path: std::path::PathBuf::from("unused-plugins.json"),
                 experiment: None,
+                presentation: crate::TerminalPresentation::Alternate,
             },
         );
         for i in 0..2 {

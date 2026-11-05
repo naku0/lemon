@@ -41,6 +41,32 @@ pub struct UiOptions {
     pub experiment_session_name: String,
     pub plugin_registry_path: PathBuf,
     pub experiment: Option<ExperimentUi>,
+    pub presentation: TerminalPresentation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalPresentation {
+    Inline,
+    Alternate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalPlan {
+    pub raw_mode: bool,
+    pub hide_cursor: bool,
+    pub alternate_screen: bool,
+    pub restore_on_drop: bool,
+}
+
+impl TerminalPresentation {
+    pub fn plan(self) -> TerminalPlan {
+        TerminalPlan {
+            raw_mode: true,
+            hide_cursor: true,
+            alternate_screen: self == Self::Alternate,
+            restore_on_drop: true,
+        }
+    }
 }
 #[derive(Clone)]
 pub struct ExperimentUi {
@@ -48,15 +74,20 @@ pub struct ExperimentUi {
     pub snapshot: Arc<Mutex<experiment::Snapshot>>,
     pub commands: SyncSender<experiment::Control>,
 }
-struct TerminalGuard;
+struct TerminalGuard {
+    presentation: TerminalPresentation,
+}
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        restore();
+        restore(self.presentation);
     }
 }
-fn restore() {
+fn restore(presentation: TerminalPresentation) {
     let _ = terminal::disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+    if presentation == TerminalPresentation::Alternate {
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+    let _ = execute!(io::stdout(), cursor::Show, crossterm::style::ResetColor);
 }
 #[derive(Clone)]
 enum EditTarget {
@@ -737,14 +768,18 @@ pub fn run(
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return Err("TUI requires a terminal; use lemon demo --headless --duration 10".into());
     }
+    let presentation = options.presentation;
     let old_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore();
+        restore(presentation);
         old_hook(info);
     }));
-    let _guard = TerminalGuard;
     terminal::enable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(io::stdout(), EnterAlternateScreen, cursor::Hide).map_err(|e| e.to_string())?;
+    let _guard = TerminalGuard { presentation };
+    if presentation == TerminalPresentation::Alternate {
+        execute!(io::stdout(), EnterAlternateScreen).map_err(|e| e.to_string())?;
+    }
+    execute!(io::stdout(), cursor::Hide).map_err(|e| e.to_string())?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
     let interrupt = options.interrupt.clone();
@@ -815,6 +850,28 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_plans_distinguish_inline_alternate_and_cleanup() {
+        assert_eq!(
+            TerminalPresentation::Inline.plan(),
+            TerminalPlan {
+                raw_mode: true,
+                hide_cursor: true,
+                alternate_screen: false,
+                restore_on_drop: true,
+            }
+        );
+        assert_eq!(
+            TerminalPresentation::Alternate.plan(),
+            TerminalPlan {
+                raw_mode: true,
+                hide_cursor: true,
+                alternate_screen: true,
+                restore_on_drop: true,
+            }
+        );
+    }
     fn view() -> View {
         View::new(
             &Config::default(),
@@ -827,6 +884,7 @@ mod tests {
                 experiment_session_name: Config::default().session.name,
                 plugin_registry_path: PathBuf::from("unused-plugins.json"),
                 experiment: None,
+                presentation: TerminalPresentation::Alternate,
             },
         )
     }
@@ -1095,6 +1153,7 @@ mod tests {
                 experiment_session_name: "session".into(),
                 plugin_registry_path: registry,
                 experiment: None,
+                presentation: TerminalPresentation::Alternate,
             },
         );
         assert_eq!(v.plugins.len(), 1);
