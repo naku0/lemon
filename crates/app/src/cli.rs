@@ -726,6 +726,8 @@ pub struct Resolved {
     pub log: LogLevel,
     pub experiment_directory: String,
     pub experiment_session_name: String,
+    pub sample_rate_source: String,
+    pub sample_rate_base_hz: f64,
 }
 pub fn resolve(
     cli: &Cli,
@@ -748,6 +750,11 @@ pub fn resolve(
     } else {
         Config::default()
     };
+    let sample_rate_base_hz = experiment.source.sample_rate_hz;
+    let sample_rate_source = config_path
+        .as_ref()
+        .map(|path| format!("config JSON: {}", path.display()))
+        .unwrap_or_else(|| "значение по умолчанию".into());
     let mut settings = user.unwrap_or_else(|| {
         let mut s = Settings::default();
         s.general.fps = experiment.tui_hz;
@@ -902,6 +909,8 @@ pub fn resolve(
         log,
         experiment_directory,
         experiment_session_name,
+        sample_rate_source,
+        sample_rate_base_hz,
     })
 }
 pub fn legacy_hint(args: &[String]) -> Option<&'static str> {

@@ -174,6 +174,8 @@ fn run() -> Result<()> {
             settings_path,
             protocols_dir.clone(),
             config_file,
+            resolved.sample_rate_source,
+            resolved.sample_rate_base_hz,
         );
     }
     // External replay is normalized in an owned temporary directory, then uses the existing Replay.

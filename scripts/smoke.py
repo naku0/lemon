@@ -134,7 +134,7 @@ def tui_run(config, exit_key, record):
         assert proc.poll() is None
         assert not termios.tcgetattr(slave)[3] & termios.ICANON, "closing Help must keep TUI in raw mode"
         os.write(master, b"\x1b[B\r")
-        wait_for(master, output, "Plugins — local registry")
+        wait_for(master, output, "Плагины — локальный реестр")
         os.write(master, b"\x1b")
         wait_for(master, output, "Общее меню")
         os.write(master, b"\x1b")

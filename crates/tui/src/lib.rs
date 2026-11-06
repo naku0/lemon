@@ -247,6 +247,10 @@ pub struct ActiveConfigurationOwned {
     pub ports: Vec<String>,
     pub channels: Vec<String>,
     pub sample_rate_hz: f64,
+    /// Where the effective nominal rate came from after CLI/config/default resolution.
+    pub sample_rate_source: String,
+    /// The value before any higher-precedence override was applied.
+    pub sample_rate_base_hz: f64,
 }
 struct TerminalGuard {
     plan: TerminalPlan,
@@ -687,11 +691,13 @@ impl View {
             bands: Vec::new(),
             overlay: None,
             message: if let Some(error) = registry_error {
-                format!("Plugin registry unavailable: {error}")
+                format!("Реестр плагинов недоступен: {error}")
             } else if unavailable == 0 {
                 String::new()
             } else {
-                format!("{unavailable} connected plugin(s) unavailable. See Plugins.")
+                format!(
+                    "Недоступны подключённые плагины: {unavailable}. Откройте раздел «Плагины»."
+                )
             },
             selection: 0,
             session_selection: 0,
@@ -998,6 +1004,10 @@ impl View {
                     settings_snapshot: self.settings.clone(),
                     confirm_unsaved: false,
                 });
+            } else {
+                state.message =
+                    "Общее меню доступно с главного экрана. Сначала завершите текущий шаг или вернитесь назад."
+                        .into();
             }
             return None;
         }
@@ -1964,7 +1974,7 @@ impl View {
                 self.plugin_selection = self
                     .plugin_selection
                     .min(self.plugins.len().saturating_sub(1));
-                self.message = "Plugin statuses refreshed; no code was run".into();
+                self.message = "Состояния плагинов обновлены; код плагинов не запускался".into();
             }
             Err(e) => self.message = e.to_string(),
         }
@@ -1990,7 +2000,7 @@ impl View {
         match plugins::Platform::open(&self.plugin_registry_path).and_then(|mut p| p.remove(&id)) {
             Ok(()) => {
                 self.refresh_plugins();
-                self.message = format!("Removed {id} from registry; files were not deleted");
+                self.message = format!("Плагин {id} удалён из реестра; файлы не удалялись");
             }
             Err(e) => self.message = e.to_string(),
         }
@@ -2229,6 +2239,8 @@ mod tests {
                     ports: vec![],
                     channels: vec![],
                     sample_rate_hz: 250.0,
+                    sample_rate_source: "config JSON".into(),
+                    sample_rate_base_hz: 250.0,
                 },
                 folder_access: Arc::new(DeniedFolderAccess),
                 bridge: guided_bridge(),
@@ -2300,6 +2312,8 @@ mod tests {
                         ports: vec![],
                         channels: vec!["A0".into()],
                         sample_rate_hz: 250.0,
+                        sample_rate_source: "значение по умолчанию".into(),
+                        sample_rate_base_hz: 250.0,
                     },
                     folder_access: Arc::new(RecordingFolderAccess {
                         created: Arc::clone(&created),
@@ -2351,6 +2365,8 @@ mod tests {
                         ports: Vec::new(),
                         channels: vec!["A0".into()],
                         sample_rate_hz: 250.0,
+                        sample_rate_source: "значение по умолчанию".into(),
+                        sample_rate_base_hz: 250.0,
                     },
                     folder_access: Arc::new(RecordingFolderAccess {
                         created: Arc::new(Mutex::new(Vec::new())),
@@ -2601,6 +2617,28 @@ mod tests {
 
         assert!(view.service.is_none());
         assert!(view.message.contains("недоступно"));
+    }
+
+    #[test]
+    fn general_menu_shortcut_explains_unavailable_guided_surfaces() {
+        let mut view = guided_view();
+        for page in [
+            GuidedPage::Program,
+            GuidedPage::Saving,
+            GuidedPage::FolderPicker,
+            GuidedPage::Preflight,
+            GuidedPage::BetweenExperiments,
+        ] {
+            view.guided.as_mut().expect("guided state").page = page;
+            view.guided_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+            assert!(view.service.is_none());
+            assert!(view
+                .guided
+                .as_ref()
+                .expect("guided state")
+                .message
+                .contains("Общее меню"));
+        }
     }
 
     fn test_protocol_entry() -> experiment::Entry {
@@ -3072,7 +3110,7 @@ mod tests {
         );
         assert_eq!(v.plugins.len(), 1);
         assert_eq!(v.plugins[0].state, plugins::PluginState::Unavailable);
-        assert!(v.message.contains("unavailable"));
+        assert!(v.message.contains("Недоступны подключённые плагины"));
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]

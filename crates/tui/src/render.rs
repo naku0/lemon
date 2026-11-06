@@ -272,7 +272,7 @@ pub(super) fn draw(
         2 => "C Channel  Settings: linear/log PSD",
         3 => "P Absolute/Relative/Baseline  C Channel",
         4 => "Up/Down Select field  Enter Edit (before recording)",
-        5 => "[/] or PgUp/PgDn: Category | Ctrl+R Reset all | Acquisition/DSP locked",
+        5 => "[/] категория (PgUp/PgDn — алиасы) | Ctrl+R Сбросить всё | Параметры записи/DSP заблокированы",
         6 => "Plugins are inspected only; this screen never builds or runs plugin code",
         _ => "Protocol timing uses the recording timeline; EEG recording continues while paused",
     };
@@ -406,15 +406,28 @@ fn service_screen(
         super::ServicePage::Menu => {
             "[↑/↓] Выбрать  [Enter] Открыть  [Esc/M] Назад  [?] Помощь".to_string()
         }
-        super::ServicePage::Settings => format!(
-            "[↑/↓] Параметр  [←/→] Изменить  [S] Сохранить  [Esc] Назад\nНоминальная частота: {:.1} Hz · источник: эффективная config (CLI override → config JSON → settings/default){}",
-            config.source.sample_rate_hz,
-            if active_runtime {
-                " · source/DSP текущего Runtime только для чтения"
-            } else {
-                ""
-            }
-        ),
+        super::ServicePage::Settings => {
+            let provenance = v.guided.as_ref().map(|guided| {
+                format!(
+                    " · Источник: {} · Базовое значение: {:.1} Hz · Файл: {}",
+                    guided.options.configuration.sample_rate_source,
+                    guided.options.configuration.sample_rate_base_hz,
+                    guided.options.configuration.file
+                )
+            }).unwrap_or_else(|| {
+                " · Источник: активный Runtime · Базовое значение недоступно для текущего dashboard".into()
+            });
+            format!(
+                "[↑/↓] Параметр  [←/→] Изменить  [S] Сохранить  [Esc] Назад\nНоминальная частота: {:.1} Hz{}{}",
+                config.source.sample_rate_hz,
+                provenance,
+                if active_runtime {
+                    "\nПараметры источника и DSP текущего Runtime доступны только для чтения"
+                } else {
+                    ""
+                }
+            )
+        }
         super::ServicePage::Plugins => "[↑/↓] Выбрать  [Enter] Подробности  [A] Добавить  [Space] Вкл/выкл  [X] Удалить  [Esc] Назад".into(),
         super::ServicePage::Help | super::ServicePage::About => {
             "[Enter/Esc] Вернуться в общее меню".into()
@@ -676,7 +689,7 @@ fn guided_screen(f: &mut Frame, area: Rect, v: &View) {
         super::GuidedPage::Home => {
             "[↑/↓] Выбрать  [Enter] Открыть  [M] Общее меню  [?] Помощь  [Q] Выйти"
         }
-        super::GuidedPage::Program => "[Tab] Область  [Enter] Добавить  [Delete] Удалить  [PgUp/PgDn] Порядок  [→] К сохранению  [Esc] Назад",
+        super::GuidedPage::Program => "[Tab] Область  [Enter] Добавить  [Delete] Удалить  [Ctrl+↑/↓] Порядок (PgUp/PgDn — алиасы)  [→] К сохранению  [Esc] Назад",
         super::GuidedPage::Saving => "[F] Выбрать папку  [N] Имя сессии  [Enter] Проверить и продолжить  [←] Назад",
         super::GuidedPage::FolderPicker => "[↑/↓] Выбрать  [Enter] Открыть  [Backspace] Вверх  [P] Ввести путь  [C] Создать  [S] Выбрать  [Esc] Назад",
         super::GuidedPage::Preflight => match g.preflight.as_ref().map(|snapshot| snapshot.readiness) {
@@ -1635,7 +1648,7 @@ fn settings(f: &mut Frame, area: Rect, v: &View, c: &Config, p: &Palette) {
     f.render_widget(Paragraph::new(lines), body_area);
     f.render_widget(
         Paragraph::new(format!(
-            "[ / ] or PgUp/PgDn: category | Up/Down: setting\n{}\n{}\n{}",
+            "[/] категория (PgUp/PgDn — алиасы) | ↑/↓: параметр\n{}\n{}\n{}",
             field.hint(),
             field.name(),
             field.value(&v.settings, c)
@@ -1648,7 +1661,7 @@ fn plugins(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
     let mut lines = Vec::new();
     if v.plugins.is_empty() {
         lines.push(Line::from(
-            "No plugins registered. Press A to add a local plugin directory.",
+            "Плагины не зарегистрированы. Нажмите A, чтобы добавить локальный каталог плагина.",
         ));
     }
     for (index, plugin) in v.plugins.iter().enumerate() {
@@ -1691,7 +1704,7 @@ fn plugins(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(panel("Plugins — local registry", v)),
+            .block(panel("Плагины — локальный реестр", v)),
         area,
     );
 }
@@ -1974,6 +1987,8 @@ mod tests {
                         ports: Vec::new(),
                         channels: vec!["A0".into(), "A2".into()],
                         sample_rate_hz: 250.0,
+                        sample_rate_source: "значение по умолчанию".into(),
+                        sample_rate_base_hz: 250.0,
                     },
                     folder_access: Arc::new(NoopFolderAccess),
                     bridge: crate::GuidedBridge {
@@ -2091,6 +2106,35 @@ mod tests {
     }
 
     #[test]
+    fn guided_resize_wide_compact_wide_clears_previous_edges() {
+        let config = Config::default();
+        let mut view = guided_runtime_view();
+        view.guided.as_mut().expect("guided state").page = super::super::GuidedPage::Program;
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).expect("terminal");
+        for (width, height) in [(140, 30), (52, 14), (140, 30)] {
+            terminal.backend_mut().resize(width, height);
+            terminal
+                .resize(Rect::new(0, 0, width, height))
+                .expect("resize");
+            terminal
+                .draw(|frame| draw(frame, &config, &[], &view, &RuntimeStatus::default(), 0))
+                .expect("guided render");
+            let buffer = terminal.backend().buffer();
+            assert_eq!(
+                buffer[(width - 1, 0)].bg,
+                view.settings.appearance.palette().background
+            );
+            assert_eq!(
+                buffer[(width - 1, height - 1)].bg,
+                view.settings.appearance.palette().background
+            );
+            assert!((0..height).all(|y| {
+                buffer[(width - 1, y)].symbol() != "[" && buffer[(width - 1, y)].symbol() != "]"
+            }));
+        }
+    }
+
+    #[test]
     fn guided_experiment_centers_the_instruction_inside_the_full_width_frame() {
         let config = Config::default();
         let mut view = guided_runtime_view();
@@ -2199,6 +2243,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn settings_show_effective_value_source_and_base_value() {
+        let config = Config::default();
+        let mut view = guided_runtime_view();
+        view.open_service_menu(super::super::ReturnContext::Home);
+        view.service.as_mut().expect("service menu").page = super::super::ServicePage::Settings;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, &config, &[], &view, &RuntimeStatus::default(), 0))
+            .expect("settings render");
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("Номинальная частота:"));
+        assert!(text.contains("Источник:"));
+        assert!(text.contains("Базовое значение:"));
     }
     #[test]
     fn dark_waveform_brightness_stays_in_256_color_space() {

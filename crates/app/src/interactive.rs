@@ -22,7 +22,16 @@ impl tui::FolderAccess for LocalFolderAccess {
     fn directories(&self, root: &Path) -> Result<Vec<PathBuf>> {
         let mut directories = fs::read_dir(root)
             .map_err(|error| error.to_string())?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .map(|entry| {
+                entry.map(|entry| entry.path()).map_err(|error| {
+                    format!(
+                        "не удалось прочитать элемент каталога {}: {error}",
+                        root.display()
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .filter(|path| path.is_dir())
             .collect::<Vec<_>>();
         directories.sort();
@@ -111,6 +120,8 @@ pub fn run(
     settings_path: PathBuf,
     directory: Option<PathBuf>,
     config_file: String,
+    sample_rate_source: String,
+    sample_rate_base_hz: f64,
 ) -> Result<()> {
     let directory = protocols(directory, &settings_path)?;
     let channel_names = if config.source.serial_channel_tags.is_empty() {
@@ -159,6 +170,8 @@ pub fn run(
                         ports: config.source.ports.clone(),
                         channels: channel_names.clone(),
                         sample_rate_hz: config.source.sample_rate_hz,
+                        sample_rate_source: sample_rate_source.clone(),
+                        sample_rate_base_hz,
                     },
                     folder_access: Arc::new(LocalFolderAccess),
                     bridge: GuidedBridge {
@@ -557,9 +570,17 @@ fn coordinator_loop(
                     if let Some(run) = replay.take() {
                         let _ = run.runtime.shutdown();
                     }
+                    if let Some(run) = preflight.take() {
+                        let _ = run.runtime.shutdown();
+                    }
+                    if let Some(run) = recording.take() {
+                        let _ = run.controller.commands.send(experiment::Control::Cancel(
+                            "Возврат на главный экран".into(),
+                        ));
+                        let _ = run.runtime.shutdown();
+                        let _ = run.worker.join();
+                    }
                     session = None;
-                    preflight = None;
-                    recording = None;
                 }
                 UiAction::LaunchDashboard(_) => {
                     // LaunchDashboard closes the inline TUI and is handled by
