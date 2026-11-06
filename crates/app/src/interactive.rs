@@ -2,16 +2,17 @@
 use crate::experiment_controller;
 use app::Runtime;
 use core_types::{Broadcast, Command, Config, RecordingRequest, Result, RuntimeStatus};
-use experiment::{self, Entry, ExecutionOutcome, ItemStatus, Session};
+use experiment::{self, ExecutionOutcome, ItemStatus, Session};
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{atomic::AtomicBool, mpsc, Arc},
     time::{Duration, Instant},
 };
 use tui::{
-    settings::Settings, ActiveConfigurationOwned, KeyCode, Selection, SessionScreen,
+    settings::Settings, ActiveConfigurationOwned, AppEvent, DashboardRequest, DashboardResume,
+    GuidedBridge, PreflightReadiness, PreflightSnapshot, Selection, SessionItemSnapshot,
     TerminalPresentation, UiAction, UiOptions,
 };
 
@@ -92,168 +93,21 @@ fn protocols(directory: Option<PathBuf>, settings_path: &Path) -> Result<PathBuf
     Ok(directory)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreflightDecision {
-    Start,
-    Back,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Readiness {
-    Waiting,
-    Ready,
-    Warning,
-    Critical,
-}
-
-fn readiness(count: u64, elapsed: f64, critical: bool, has_warnings: bool) -> Readiness {
+fn readiness(count: u64, elapsed: f64, critical: bool, has_warnings: bool) -> PreflightReadiness {
     if critical {
-        Readiness::Critical
+        PreflightReadiness::Critical
     } else if count == 0 || elapsed < 3.0 {
-        Readiness::Waiting
+        PreflightReadiness::Waiting
     } else if has_warnings {
-        Readiness::Warning
+        PreflightReadiness::Warning
     } else {
-        Readiness::Ready
-    }
-}
-
-fn preflight(
-    runtime: &mut Runtime,
-    config: &Config,
-    warnings: &mut Vec<String>,
-    settings: &Settings,
-) -> Result<PreflightDecision> {
-    let mut screen = SessionScreen::open(settings)?;
-    let started = Instant::now();
-    let mut first = None;
-    let mut count = 0u64;
-    let mut ranges = BTreeMap::<String, (f64, f64)>::new();
-    loop {
-        if let Some(sub) = &runtime.subscription {
-            while let Ok(block) = sub.try_recv() {
-                first.get_or_insert_with(Instant::now);
-                count += block
-                    .raw_channels
-                    .first()
-                    .map_or(0, |c| c.samples.len() as u64);
-                for channel in &block.raw_channels {
-                    for sample in &channel.samples {
-                        if sample.value.is_finite() {
-                            let r = ranges
-                                .entry(channel.id.clone())
-                                .or_insert((sample.value, sample.value));
-                            r.0 = r.0.min(sample.value);
-                            r.1 = r.1.max(sample.value);
-                        }
-                    }
-                }
-            }
-        }
-        let status = runtime
-            .status
-            .lock()
-            .map_err(|_| "runtime status poisoned")?
-            .clone();
-        let elapsed = first.map_or(0., |t| Instant::now().duration_since(t).as_secs_f64());
-        let critical = status.fatal_error.is_some() || status.finished;
-        let has_warnings = status.lost_samples > 0
-            || status.errors > 0
-            || ranges.values().any(|(min, max)| {
-                max - min < 1e-9 || min.abs().max(max.abs()) > config.processing.expected_abs_max
-            });
-        let readiness = readiness(count, elapsed, critical, has_warnings);
-        let flow_state = if critical {
-            "Невозможно начать запись"
-        } else if count == 0 {
-            "Поток ещё не обнаружен"
-        } else if status.lost_samples > 0 {
-            "Обнаружены пропуски данных"
-        } else {
-            "Данные поступают"
-        };
-        let ports = if config.source.ports.is_empty() {
-            "не указаны".into()
-        } else {
-            config.source.ports.join(", ")
-        };
-        let channel_names = if ranges.is_empty() {
-            config.source.serial_channel_tags.join(", ")
-        } else {
-            ranges.keys().cloned().collect::<Vec<_>>().join(", ")
-        };
-        let mut body=format!("{flow_state}\n\nИсточник: {}\nПорты: {ports}\nКаналы: {}\nНоминальная частота: {:.3} Гц\nФактическая скорость приёма: {:.1} кадров/с\nНаблюдение: {:.1} с · принято кадров: {count}\nПропуски: {} · ошибки: {}\n\n",config.source.mode,if channel_names.is_empty(){"ожидание данных"}else{&channel_names},config.source.sample_rate_hz,count as f64/elapsed.max(0.001),elapsed,status.lost_samples,status.errors);
-        for (channel, (min, max)) in &ranges {
-            body.push_str(&format!(
-                "Канал {channel}: {min:.2} … {max:.2}{}{}\n",
-                if max - min < 1e-9 {
-                    " — постоянный уровень"
-                } else {
-                    ""
-                },
-                if min.abs().max(max.abs()) > config.processing.expected_abs_max {
-                    " — превышен ожидаемый диапазон"
-                } else {
-                    ""
-                }
-            ));
-        }
-        if let Some(error) = &status.fatal_error {
-            body.push_str(&format!(
-                "\nИсточник недоступен: {error}. Проверьте конфигурацию и подключение."
-            ));
-        } else if elapsed == 0. && started.elapsed().as_secs() > 5 {
-            body.push_str("\nДанные пока не поступают. Проверьте подключение и конфигурацию.");
-        } else if matches!(readiness, Readiness::Ready | Readiness::Warning) {
-            body.push_str("\nПроверка потока завершена. Предупреждения можно принять. Это не оценка физиологического качества EEG.");
-        }
-        let action = match readiness {
-            Readiness::Critical => "Старт недоступен. Исправьте ошибку или вернитесь назад.",
-            Readiness::Waiting => "Подождите минимум 3 секунды поступающего потока.",
-            Readiness::Warning => "[Enter] Начать несмотря на предупреждения",
-            Readiness::Ready => "[Enter] Начать запись",
-        };
-        match screen.show(
-            "Шаг 3 из 4 · Готовность оборудования",
-            &body,
-            &format!("{action}\n[Esc/←] Вернуться к сохранению"),
-        )? {
-            Some(KeyCode::Enter) if matches!(readiness, Readiness::Ready | Readiness::Warning) => {
-                if status.lost_samples > 0 {
-                    warnings.push(format!(
-                        "Preflight: обнаружено потерянных отсчётов: {}",
-                        status.lost_samples
-                    ));
-                }
-                if status.errors > 0 {
-                    warnings.push(format!(
-                        "Preflight: источник сообщил ошибок: {}",
-                        status.errors
-                    ));
-                }
-                for (channel, (min, max)) in &ranges {
-                    if max - min < 1e-9 {
-                        warnings.push(format!(
-                            "Preflight: канал {channel} имеет постоянный уровень"
-                        ));
-                    }
-                    if min.abs().max(max.abs()) > config.processing.expected_abs_max {
-                        warnings.push(format!(
-                            "Preflight: канал {channel} превышает ожидаемый диапазон"
-                        ));
-                    }
-                }
-                return Ok(PreflightDecision::Start);
-            }
-            Some(KeyCode::Esc | KeyCode::Left) => return Ok(PreflightDecision::Back),
-            _ => {}
-        }
+        PreflightReadiness::Ready
     }
 }
 
 pub fn run(
     config: Config,
-    settings: Settings,
+    mut settings: Settings,
     settings_path: PathBuf,
     directory: Option<PathBuf>,
     config_file: String,
@@ -266,349 +120,967 @@ pub fn run(
     } else {
         config.source.serial_channel_tags.clone()
     };
-    let mut broadcast = Broadcast::default();
-    let subscription = broadcast.subscribe(1);
-    let (commands, _) = std::sync::mpsc::sync_channel(1);
-    let stop = Arc::new(AtomicBool::new(false));
-    let exit = tui::run(
-        &config,
-        &[],
-        subscription,
-        commands,
-        Arc::new(std::sync::Mutex::new(RuntimeStatus::default())),
-        stop,
-        UiOptions {
-            settings,
-            settings_path: settings_path.clone(),
-            interrupt: Arc::new(AtomicBool::new(false)),
-            data_directory_locked: false,
-            experiment_directory: directory.display().to_string(),
-            experiment_session_name: config.session.name.clone(),
-            plugin_registry_path: plugins::default_registry_path().map_err(|e| e.to_string())?,
-            experiment: None,
-            presentation: TerminalPresentation::Inline,
-            guided: Some(tui::GuidedOptions {
-                protocols_directory: directory,
-                output_root: PathBuf::from(&config.recording_dir),
-                demo: config.source.mode == "synthetic",
-                configuration: ActiveConfigurationOwned {
-                    file: config_file,
-                    source: config.source.mode.clone(),
-                    ports: config.source.ports.clone(),
-                    channels: channel_names,
-                    sample_rate_hz: config.source.sample_rate_hz,
-                },
-                folder_access: Arc::new(LocalFolderAccess),
-            }),
-        },
-    )?;
-    match exit.action {
-        UiAction::StartGuidedSession { selection } => {
-            conduct(config, exit.settings, settings_path, selection)
-        }
-        UiAction::OpenReplay => {
-            println!("{}", external_action_guidance(UiAction::OpenReplay));
-            Ok(())
-        }
-        UiAction::OpenAnalyze => {
-            println!("{}", external_action_guidance(UiAction::OpenAnalyze));
-            Ok(())
-        }
-        UiAction::OpenPlugins | UiAction::OpenSettings | UiAction::Exit => Ok(()),
-    }
-}
-
-fn external_action_guidance(action: UiAction) -> &'static str {
-    match action {
-        UiAction::OpenReplay => {
-            "Воспроизведение не запущено: выберите запись командой `lemon run replay <INPUT>`."
-        }
-        UiAction::OpenAnalyze => {
-            "Анализ не запущен: выберите запись командой `lemon run analyze <INPUT> --output <OUTPUT>`."
-        }
-        _ => "Действие не требует отдельного запуска.",
-    }
-}
-
-fn conduct(
-    config: Config,
-    settings: Settings,
-    settings_path: PathBuf,
-    mut selection: Selection,
-) -> Result<()> {
-    let mut preflight_warnings = Vec::new();
+    let registry = plugins::default_registry_path().map_err(|e| e.to_string())?;
+    let mut dashboard_resume = None;
     loop {
-        let mut runtime = Runtime::start(config.clone(), source::open(&config.source)?, false)?;
-        preflight_warnings.clear();
-        let decision = preflight(&mut runtime, &config, &mut preflight_warnings, &settings);
-        let shutdown = runtime.shutdown();
-        let decision = decision?;
-        shutdown?;
-        if decision == PreflightDecision::Start {
-            break;
-        }
-        let Some(updated) = tui::revise_saving(selection, &settings)? else {
-            return Ok(());
-        };
-        selection = updated;
-    }
-    let (mut session, session_dir) = Session::create(
-        &selection.root,
-        &selection.name,
-        &selection.queue,
-        config.source.clone(),
-        config.session.clone(),
-    )?;
-    let result = (|| -> Result<()> {
-        for (index, entry) in selection.queue.entries().iter().enumerate() {
-            let mut current = config.clone();
-            current.recording_dir = session_dir.to_string_lossy().into_owned();
-            current.session.name = format!("{:02}-{}", index + 1, entry.protocol().id);
-            let warnings = if index == 0 {
-                std::mem::take(&mut preflight_warnings)
-            } else {
-                Vec::new()
-            };
-            let outcome = execute(&current, &settings, &settings_path, entry, warnings);
-            session.commit_item(&session_dir, index, outcome)?;
-            let item = &session.experiments()[index];
-            if matches!(item.status(), ItemStatus::Failed | ItemStatus::Aborted) {
-                break;
-            }
-            if index + 1 < selection.queue.len() {
-                let mut screen = SessionScreen::open(&settings)?;
-                let next = selection.queue.entry(index + 1).expect("next queue entry");
-                let body=format!("{}\nСтатус: {:?}\nСохранены завершённые подходы: {} / {}\nНезавершённые: {}\nЗапись закрыта и сохранена: {}\n\nСледующий: {}",item.name(),item.status(),item.completed_trials(),item.total_trials(),item.total_trials().saturating_sub(item.completed_trials()),session_dir.join(item.relative_path()).display(),next.protocol().display_name);
-                let proceed = loop {
-                    match screen.show(
-                        "Задание завершено",
-                        &body,
-                        "[Enter] Продолжить к следующему заданию   [Esc] Завершить сессию",
-                    )? {
-                        Some(KeyCode::Enter) => break true,
-                        Some(KeyCode::Esc) => break false,
-                        _ => {}
-                    }
-                };
-                if !proceed {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    })();
-    session.finish(&session_dir)?;
-    result?;
-    let mut screen = SessionScreen::open(&settings)?;
-    let mut selected = 0usize;
-    let mut message = String::new();
-    loop {
-        let body = format!(
-            "{}\n{message}\n\n{}",
-            session_dir.display(),
-            session
-                .experiments()
-                .iter()
-                .enumerate()
-                .map(|(i, e)| format!(
-                    "{} {}: {:?} — {}/{}\n{}\n{}",
-                    if i == selected { ">" } else { " " },
-                    e.name(),
-                    e.status(),
-                    e.completed_trials(),
-                    e.total_trials(),
-                    session_dir.join(e.relative_path()).display(),
-                    e.warnings().join("\n")
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        match screen.show(
-            "Сессия завершена и сохранена",
-            &body,
-            "[↑/↓] Выбрать запись   [O] Открыть запись   [A] Запустить анализ   [Esc] Закрыть",
-        )? {
-            Some(KeyCode::Esc) => return Ok(()),
-            Some(KeyCode::Up) => selected = selected.saturating_sub(1),
-            Some(KeyCode::Down) => selected = (selected + 1).min(session.experiments().len() - 1),
-            Some(KeyCode::Char(c @ ('o' | 'O' | 'a' | 'A'))) => {
-                let path = session_dir.join(session.experiments()[selected].relative_path());
-                if !path.join("metadata.json").is_file() {
-                    message = "У этого эксперимента нет сохранённой записи.".into();
-                    continue;
-                }
-                drop(screen);
-                let mode = if matches!(c, 'a' | 'A') {
-                    "analyze"
-                } else {
-                    "replay"
-                };
-                let mut command =
-                    std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-                command.args(["run", mode]).arg(&path);
-                if mode == "analyze" {
-                    command.arg("--output").arg(session_dir.join(format!(
-                        "analysis-{}-{}",
-                        selected + 1,
-                        experiment::now_ms()
-                    )));
-                }
-                let result = command.status();
-                message = format!("{mode}: {result:?}");
-                screen = SessionScreen::open(&settings)?;
-            }
-            _ => {}
-        }
-    }
-}
-
-fn execute(
-    config: &Config,
-    settings: &Settings,
-    settings_path: &Path,
-    entry: &Entry,
-    warnings: Vec<String>,
-) -> ExecutionOutcome {
-    let mut outcome = ExecutionOutcome {
-        warnings,
-        ..ExecutionOutcome::default()
-    };
-    let source = match source::open(&config.source) {
-        Ok(source) => source,
-        Err(error) => {
-            outcome.error = Some(error);
-            return outcome;
-        }
-    };
-    let mut runtime = match Runtime::start(config.clone(), source, false) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            outcome.error = Some(error);
-            return outcome;
-        }
-    };
-    let result = (|| -> Result<PathBuf> {
-        runtime
-            .commands
-            .send(Command::StartRecording(RecordingRequest {
-                session: config.session.clone(),
-                directory: config.recording_dir.clone(),
-                create_directory: true,
-            }))
-            .map_err(|e| e.to_string())?;
-        let wait = Instant::now();
-        let path = loop {
-            let status = runtime
-                .status
-                .lock()
-                .map_err(|_| "status poisoned")?
-                .clone();
-            if let Some(error) = status.fatal_error {
-                return Err(error);
-            }
-            if status.recording_active {
-                if let Some(raw) = status.recording {
-                    break PathBuf::from(raw)
-                        .parent()
-                        .ok_or("invalid raw path")?
-                        .to_path_buf();
-                }
-            }
-            if wait.elapsed() > Duration::from_secs(5) {
-                return Err(
-                    "Не удалось начать запись. Проверьте права на папку и свободное место.".into(),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        outcome.recording_path = Some(path);
-        let (mut ui, worker) = experiment_controller::start(
-            experiment_controller::Request::from_entry(entry)?,
-            runtime.status.clone(),
-            runtime.commands.clone(),
-            runtime.stop.clone(),
-        )?;
-        ui.managed_session = true;
-        let control = ui.commands.clone();
+        let mut broadcast = Broadcast::default();
+        let subscription = broadcast.subscribe(1);
+        let (commands, _) = std::sync::mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (action_tx, action_rx) = mpsc::sync_channel(32);
+        let (event_tx, event_rx) = mpsc::sync_channel(256);
+        let coordinator_config = config.clone();
+        let coordinator =
+            std::thread::spawn(move || coordinator_loop(coordinator_config, action_rx, event_tx));
         let ui_result = tui::run(
-            config,
+            &config,
             &[],
-            runtime.subscription.take().ok_or("missing subscription")?,
-            runtime.commands.clone(),
-            runtime.status.clone(),
-            runtime.stop.clone(),
+            subscription,
+            commands,
+            Arc::new(std::sync::Mutex::new(RuntimeStatus::default())),
+            stop,
             UiOptions {
-                settings: settings.clone(),
-                settings_path: settings_path.to_path_buf(),
+                settings,
+                settings_path: settings_path.clone(),
                 interrupt: Arc::new(AtomicBool::new(false)),
-                data_directory_locked: true,
-                experiment_directory: config.recording_dir.clone(),
+                data_directory_locked: false,
+                experiment_directory: directory.display().to_string(),
                 experiment_session_name: config.session.name.clone(),
-                plugin_registry_path: plugins::default_registry_path()
-                    .map_err(|e| e.to_string())?,
-                experiment: Some(ui),
+                plugin_registry_path: registry.clone(),
+                experiment: None,
                 presentation: TerminalPresentation::Inline,
-                guided: None,
+                guided: Some(tui::GuidedOptions {
+                    protocols_directory: directory.clone(),
+                    output_root: PathBuf::from(&config.recording_dir),
+                    demo: config.source.mode == "synthetic",
+                    configuration: ActiveConfigurationOwned {
+                        file: config_file.clone(),
+                        source: config.source.mode.clone(),
+                        ports: config.source.ports.clone(),
+                        channels: channel_names.clone(),
+                        sample_rate_hz: config.source.sample_rate_hz,
+                    },
+                    folder_access: Arc::new(LocalFolderAccess),
+                    bridge: GuidedBridge {
+                        actions: action_tx,
+                        events: Arc::new(std::sync::Mutex::new(event_rx)),
+                    },
+                    dashboard_resume: dashboard_resume.take(),
+                }),
+                return_to_home: false,
             },
         );
-        let _ = control.send(experiment::Control::Cancel(
-            "Завершено пользователем".into(),
-        ));
-        let worker_result = worker.join().map_err(|_| "experiment worker panicked")?;
-        ui_result?;
-        let sidecar_path = worker_result?;
-        // The engine publishes asynchronously. Flush/ack the command queue before
-        // stopping acquisition, otherwise the last phase markers can race shutdown.
-        let fatal = runtime
-            .status
-            .lock()
-            .map_err(|_| "status poisoned")?
-            .fatal_error
-            .is_some();
-        if !fatal {
-            let (reply, received) = std::sync::mpsc::sync_channel(1);
-            runtime
-                .commands
-                .send(Command::FlushRecording(reply))
-                .map_err(|e| e.to_string())?;
-            received
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|e| format!("Не подтверждено сохранение маркеров: {e}"))??;
+        let coordinator_result = coordinator
+            .join()
+            .map_err(|_| "guided coordinator panicked".to_string())?;
+        coordinator_result?;
+        let exit = ui_result?;
+        settings = exit.settings;
+        match exit.action {
+            UiAction::LaunchDashboard(request) => {
+                match run_dashboard(
+                    &config,
+                    request.clone(),
+                    &mut settings,
+                    settings_path.clone(),
+                    registry.clone(),
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(message) => {
+                        dashboard_resume = Some(DashboardResume { request, message });
+                    }
+                }
+            }
+            UiAction::Exit => return Ok(()),
+            _ => return Ok(()),
         }
-        Ok(sidecar_path)
-    })();
+    }
+}
+
+fn run_dashboard(
+    base: &Config,
+    request: DashboardRequest,
+    settings: &mut Settings,
+    settings_path: PathBuf,
+    registry: PathBuf,
+) -> Result<bool> {
+    let mut prepared = None;
+    let mut config = match &request {
+        DashboardRequest::Replay(input) => {
+            let normalized =
+                storage::external::prepare(input, &storage::external::Options::default(), base)?;
+            let metadata = storage::read_metadata(&normalized.path)?;
+            let mut replay = metadata.config;
+            replay.source.mode = "replay".into();
+            replay.source.replay_path = normalized.path.to_string_lossy().into_owned();
+            replay.source.replay_speed = base.source.replay_speed;
+            prepared = Some(normalized);
+            replay
+        }
+        DashboardRequest::Demo => {
+            let mut demo = base.clone();
+            demo.source.mode = "synthetic".into();
+            demo.source.ports.clear();
+            demo.source.replay_path.clear();
+            demo
+        }
+        DashboardRequest::Live => {
+            if !matches!(base.source.mode.as_str(), "serial" | "serial-test") {
+                return Err(format!(
+                    "Текущая конфигурация использует источник '{}'. Для live выберите serial-конфигурацию и повторите подключение.",
+                    base.source.mode
+                ));
+            }
+            base.clone()
+        }
+    };
+    config.session = base.session.clone();
+    let source = source::open(&config.source)?;
+    let mut runtime = Runtime::start(config.clone(), source, false)?;
+    let subscription = match runtime.subscription.take() {
+        Some(subscription) => subscription,
+        None => {
+            let shutdown = runtime.shutdown();
+            return match shutdown {
+                Ok(_) => Err("dashboard: TUI subscription missing".into()),
+                Err(error) => Err(format!(
+                    "dashboard: TUI subscription missing; Runtime shutdown failed: {error}"
+                )),
+            };
+        }
+    };
+    let ports = source::list_ports().unwrap_or_default();
+    let ui_result = tui::run(
+        &config,
+        &ports,
+        subscription,
+        runtime.commands.clone(),
+        runtime.status.clone(),
+        runtime.stop.clone(),
+        UiOptions {
+            settings: settings.clone(),
+            settings_path,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            data_directory_locked: false,
+            experiment_directory: config.recording_dir.clone(),
+            experiment_session_name: config.session.name.clone(),
+            plugin_registry_path: registry,
+            experiment: None,
+            presentation: TerminalPresentation::Alternate,
+            guided: None,
+            return_to_home: true,
+        },
+    );
     let shutdown = runtime.shutdown();
-    if let Ok(status) = &shutdown {
-        if status.lost_samples > 0 || status.errors > 0 {
-            outcome.warnings.push(format!(
-                "За время записи: пропуски {}, ошибки {}",
-                status.lost_samples, status.errors
+    drop(prepared);
+    let exit = ui_result?;
+    *settings = exit.settings;
+    shutdown?;
+    Ok(matches!(exit.action, UiAction::ReturnHome))
+}
+
+struct PreflightRun {
+    run_id: u64,
+    runtime: Runtime,
+    started: Instant,
+    first_sample: Option<Instant>,
+    count: u64,
+    ranges: BTreeMap<String, (f64, f64)>,
+    selection: Selection,
+}
+
+struct RecordingRun {
+    run_id: u64,
+    index: usize,
+    runtime: Runtime,
+    controller: experiment_controller::Handle,
+    worker: std::thread::JoinHandle<Result<PathBuf>>,
+    ranges: BTreeMap<String, (f64, f64)>,
+}
+
+struct ReplayRun {
+    run_id: u64,
+    runtime: Runtime,
+    _prepared: storage::external::Prepared,
+}
+
+struct SessionRun {
+    selection: Selection,
+    session: Session,
+    directory: PathBuf,
+    preflight_warnings: Vec<String>,
+}
+
+fn coordinator_loop(
+    config: Config,
+    actions: mpsc::Receiver<UiAction>,
+    events: mpsc::SyncSender<AppEvent>,
+) -> Result<()> {
+    let mut generation = 0u64;
+    let mut preflight: Option<PreflightRun> = None;
+    let mut recording: Option<RecordingRun> = None;
+    let mut replay: Option<ReplayRun> = None;
+    let mut session: Option<SessionRun> = None;
+    loop {
+        match actions.recv_timeout(Duration::from_millis(10)) {
+            Ok(action) => match action {
+                UiAction::StartGuidedSession { selection } => {
+                    generation = generation.saturating_add(1);
+                    match source::open(&config.source)
+                        .and_then(|source| Runtime::start(config.clone(), source, false))
+                    {
+                        Ok(runtime) => {
+                            preflight = Some(PreflightRun {
+                                run_id: generation,
+                                runtime,
+                                started: Instant::now(),
+                                first_sample: None,
+                                count: 0,
+                                ranges: BTreeMap::new(),
+                                selection,
+                            });
+                            send_event(
+                                &events,
+                                AppEvent::PreflightStarted { run_id: generation },
+                                true,
+                            );
+                        }
+                        Err(message) => send_event(
+                            &events,
+                            AppEvent::OperationFailed {
+                                run_id: generation,
+                                message,
+                            },
+                            true,
+                        ),
+                    }
+                }
+                UiAction::ReturnToSaving => {
+                    if let Some(run) = preflight.take() {
+                        let run_id = run.run_id;
+                        let _ = run.runtime.shutdown();
+                        send_event(&events, AppEvent::PreflightStopped { run_id }, true);
+                    }
+                }
+                UiAction::StartRecording => {
+                    if let Some(run) = preflight.take() {
+                        let preflight_run_id = run.run_id;
+                        let run_id = preflight_run_id.saturating_add(1);
+                        generation = generation.max(run_id);
+                        let warnings = preflight_warnings(&run, &config);
+                        let selection = run.selection;
+                        if let Err(error) = run.runtime.shutdown() {
+                            send_event(
+                                &events,
+                                AppEvent::PreflightStopped {
+                                    run_id: preflight_run_id,
+                                },
+                                true,
+                            );
+                            send_event(
+                                &events,
+                                AppEvent::OperationFailed {
+                                    run_id,
+                                    message: error,
+                                },
+                                true,
+                            );
+                            continue;
+                        }
+                        send_event(
+                            &events,
+                            AppEvent::PreflightStopped {
+                                run_id: preflight_run_id,
+                            },
+                            true,
+                        );
+                        match Session::create(
+                            &selection.root,
+                            &selection.name,
+                            &selection.queue,
+                            config.source.clone(),
+                            config.session.clone(),
+                        ) {
+                            Ok((created, directory)) => {
+                                let mut context = SessionRun {
+                                    selection,
+                                    session: created,
+                                    directory,
+                                    preflight_warnings: warnings,
+                                };
+                                match start_recording(&config, &context, 0, run_id) {
+                                    Ok(run) => {
+                                        announce_recording(&run, &events);
+                                        recording = Some(run);
+                                    }
+                                    Err(error) => {
+                                        fail_session_start(&mut context, 0, error)?;
+                                        finish_session_event(&mut context, run_id, &events)?;
+                                    }
+                                }
+                                session = Some(context);
+                            }
+                            Err(message) => send_event(
+                                &events,
+                                AppEvent::OperationFailed { run_id, message },
+                                true,
+                            ),
+                        }
+                    }
+                }
+                UiAction::PauseResumeExperiment => {
+                    if let Some(run) = &recording {
+                        let _ = run
+                            .controller
+                            .commands
+                            .try_send(experiment::Control::PauseResume);
+                    }
+                }
+                UiAction::CancelExperiment => {
+                    if let Some(run) = &recording {
+                        let _ = run
+                            .controller
+                            .commands
+                            .try_send(experiment::Control::Cancel(
+                                "Остановлено пользователем".into(),
+                            ));
+                    }
+                }
+                UiAction::ContinueQueue => {
+                    if let Some(context) = &session {
+                        let index = context
+                            .session
+                            .experiments()
+                            .iter()
+                            .position(|item| item.status() == ItemStatus::NotStarted);
+                        if let Some(index) = index {
+                            generation = generation.saturating_add(1);
+                            match start_recording(&config, context, index, generation) {
+                                Ok(run) => {
+                                    announce_recording(&run, &events);
+                                    recording = Some(run);
+                                }
+                                Err(error) => {
+                                    let context = session
+                                        .as_mut()
+                                        .expect("session exists while continuing its queue");
+                                    fail_session_start(context, index, error)?;
+                                    finish_session_event(context, generation, &events)?;
+                                }
+                            }
+                        } else if let Some(context) = &mut session {
+                            finish_session_event(context, generation, &events)?;
+                        }
+                    }
+                }
+                UiAction::FinishSession => {
+                    if let Some(context) = &mut session {
+                        finish_session_event(context, generation, &events)?;
+                    }
+                }
+                UiAction::AnalyzeInput { input, output } => {
+                    run_analysis(&config, input, output, &events);
+                }
+                UiAction::AnalyzeSessionItem(index) => {
+                    if let Some(context) = &session {
+                        if let Some(input) = recording_path(context, index) {
+                            let output = context.directory.join(format!(
+                                "analysis-{}-{}",
+                                index + 1,
+                                experiment::now_ms()
+                            ));
+                            run_analysis(&config, input, output, &events);
+                        }
+                    }
+                }
+                UiAction::ReplayInput(input) => {
+                    if let Some(run) = replay.take() {
+                        let _ = run.runtime.shutdown();
+                    }
+                    generation = generation.saturating_add(1);
+                    match start_replay(&config, input.clone(), generation) {
+                        Ok(run) => {
+                            send_event(
+                                &events,
+                                AppEvent::ReplayStarted {
+                                    run_id: generation,
+                                    path: input,
+                                },
+                                true,
+                            );
+                            replay = Some(run);
+                        }
+                        Err(message) => send_event(
+                            &events,
+                            AppEvent::OperationFailed {
+                                run_id: generation,
+                                message,
+                            },
+                            true,
+                        ),
+                    }
+                }
+                UiAction::ReplaySessionItem(index) => {
+                    let input = session
+                        .as_ref()
+                        .and_then(|context| recording_path(context, index));
+                    if let Some(input) = input {
+                        if let Some(run) = replay.take() {
+                            let _ = run.runtime.shutdown();
+                        }
+                        generation = generation.saturating_add(1);
+                        match start_replay(&config, input.clone(), generation) {
+                            Ok(run) => {
+                                send_event(
+                                    &events,
+                                    AppEvent::ReplayStarted {
+                                        run_id: generation,
+                                        path: input,
+                                    },
+                                    true,
+                                );
+                                replay = Some(run);
+                            }
+                            Err(message) => send_event(
+                                &events,
+                                AppEvent::OperationFailed {
+                                    run_id: generation,
+                                    message,
+                                },
+                                true,
+                            ),
+                        }
+                    }
+                }
+                UiAction::ReturnHome => {
+                    if let Some(run) = replay.take() {
+                        let _ = run.runtime.shutdown();
+                    }
+                    session = None;
+                    preflight = None;
+                    recording = None;
+                }
+                UiAction::LaunchDashboard(_) => {
+                    // LaunchDashboard closes the inline TUI and is handled by
+                    // the outer presentation coordinator, never this worker.
+                }
+                UiAction::OpenPlugins | UiAction::OpenSettings => {}
+                UiAction::Exit => break,
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(run) = &mut preflight {
+            poll_preflight(run, &config, &events)?;
+        }
+        if let Some(run) = &mut recording {
+            poll_recording(run, &events)?;
+        }
+        if let Some(run) = &mut replay {
+            poll_replay(run, &events)?;
+        }
+        if replay.as_ref().is_some_and(|run| {
+            run.runtime
+                .status
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .finished
+        }) {
+            let run = replay
+                .take()
+                .expect("finished replay was checked immediately before take");
+            let run_id = run.run_id;
+            let result = run.runtime.shutdown();
+            let message = result.map_or_else(
+                |error| format!("Воспроизведение завершилось с ошибкой: {error}"),
+                |_| "Воспроизведение завершено".into(),
+            );
+            send_event(&events, AppEvent::ReplayFinished { run_id, message }, true);
+        }
+        if recording
+            .as_ref()
+            .is_some_and(|run| run.worker.is_finished())
+        {
+            let run = recording
+                .take()
+                .expect("finished recording was checked immediately before take");
+            if let Some(context) = &mut session {
+                let failed = finish_recording(run, context, &events)?;
+                let queue_finished = !context
+                    .session
+                    .experiments()
+                    .iter()
+                    .any(|item| item.status() == ItemStatus::NotStarted);
+                if failed || queue_finished {
+                    finish_session_event(context, generation, &events)?;
+                }
+            }
+        }
+    }
+    if let Some(run) = preflight {
+        let _ = run.runtime.shutdown();
+    }
+    if let Some(run) = recording {
+        let _ = run.controller.commands.send(experiment::Control::Cancel(
+            "LEMON закрыт пользователем".into(),
+        ));
+        let _ = run.runtime.shutdown();
+        let _ = run.worker.join();
+    }
+    if let Some(run) = replay {
+        let _ = run.runtime.shutdown();
+    }
+    Ok(())
+}
+
+fn send_event(events: &mpsc::SyncSender<AppEvent>, event: AppEvent, essential: bool) {
+    if essential {
+        let _ = events.send(event);
+    } else {
+        let _ = events.try_send(event);
+    }
+}
+
+fn announce_recording(run: &RecordingRun, events: &mpsc::SyncSender<AppEvent>) {
+    let snapshot = run
+        .controller
+        .snapshot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    send_event(
+        events,
+        AppEvent::ExperimentStarted {
+            run_id: run.run_id,
+            snapshot,
+        },
+        true,
+    );
+}
+
+fn observe_ranges(
+    ranges: &mut BTreeMap<String, (f64, f64)>,
+    block: &core_types::ProcessedSignalBlock,
+) {
+    for channel in &block.raw_channels {
+        for sample in &channel.samples {
+            if sample.value.is_finite() {
+                let range = ranges
+                    .entry(channel.id.clone())
+                    .or_insert((sample.value, sample.value));
+                range.0 = range.0.min(sample.value);
+                range.1 = range.1.max(sample.value);
+            }
+        }
+    }
+}
+
+fn poll_preflight(
+    run: &mut PreflightRun,
+    config: &Config,
+    events: &mpsc::SyncSender<AppEvent>,
+) -> Result<()> {
+    if let Some(subscription) = &run.runtime.subscription {
+        while let Ok(block) = subscription.try_recv() {
+            run.first_sample.get_or_insert_with(Instant::now);
+            run.count += block
+                .raw_channels
+                .first()
+                .map_or(0, |channel| channel.samples.len() as u64);
+            observe_ranges(&mut run.ranges, &block);
+            send_event(
+                events,
+                AppEvent::SignalBlock {
+                    run_id: run.run_id,
+                    block,
+                },
+                false,
+            );
+        }
+    }
+    let status = run
+        .runtime
+        .status
+        .lock()
+        .map_err(|_| "runtime status poisoned")?
+        .clone();
+    let elapsed = run
+        .first_sample
+        .map_or(0.0, |first| first.elapsed().as_secs_f64());
+    let range_warning = run.ranges.values().any(|(min, max)| {
+        max - min < 1e-9 || min.abs().max(max.abs()) > config.processing.expected_abs_max
+    });
+    let critical = status.fatal_error.is_some() || status.finished;
+    let has_warnings = status.lost_samples > 0 || status.errors > 0 || range_warning;
+    let mut warnings = Vec::new();
+    if run.started.elapsed() > Duration::from_secs(5) && run.count == 0 {
+        warnings.push("Данные пока не поступают".into());
+    }
+    if status.lost_samples > 0 {
+        warnings.push("Обнаружены пропуски данных".into());
+    }
+    for (channel, (min, max)) in &run.ranges {
+        if max - min < 1e-9 {
+            warnings.push(format!("Канал {channel} имеет постоянный уровень"));
+        }
+        if min.abs().max(max.abs()) > config.processing.expected_abs_max {
+            warnings.push(format!("Канал {channel}: превышен ожидаемый диапазон"));
+        }
+    }
+    send_event(
+        events,
+        AppEvent::PreflightSnapshot(PreflightSnapshot {
+            run_id: run.run_id,
+            readiness: readiness(run.count, elapsed, critical, has_warnings),
+            source: config.source.mode.clone(),
+            ports: config.source.ports.clone(),
+            channels: if run.ranges.is_empty() {
+                config.source.serial_channel_tags.clone()
+            } else {
+                run.ranges.keys().cloned().collect()
+            },
+            nominal_rate_hz: config.source.sample_rate_hz,
+            actual_rate_hz: run.count as f64 / elapsed.max(0.001),
+            received_samples: run.count,
+            lost_samples: status.lost_samples,
+            errors: status.errors,
+            ranges: run
+                .ranges
+                .iter()
+                .map(|(channel, (min, max))| (channel.clone(), *min, *max))
+                .collect(),
+            warnings,
+            fatal_error: status.fatal_error,
+        }),
+        false,
+    );
+    Ok(())
+}
+
+fn preflight_warnings(run: &PreflightRun, config: &Config) -> Vec<String> {
+    let status = run
+        .runtime
+        .status
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut warnings = Vec::new();
+    if status.lost_samples > 0 {
+        warnings.push(format!("Preflight: пропуски: {}", status.lost_samples));
+    }
+    if status.errors > 0 {
+        warnings.push(format!("Preflight: ошибки: {}", status.errors));
+    }
+    for (channel, (min, max)) in &run.ranges {
+        if max - min < 1e-9 {
+            warnings.push(format!(
+                "Preflight: канал {channel} имеет постоянный уровень"
+            ));
+        }
+        if min.abs().max(max.abs()) > config.processing.expected_abs_max {
+            warnings.push(format!(
+                "Preflight: канал {channel} превышает ожидаемый диапазон"
             ));
         }
     }
-    match result {
-        Ok(sidecar_path) => outcome.sidecar_path = Some(sidecar_path),
-        Err(error) => outcome.error = Some(error),
+    warnings
+}
+
+fn start_recording(
+    base: &Config,
+    context: &SessionRun,
+    index: usize,
+    run_id: u64,
+) -> Result<RecordingRun> {
+    let entry = context
+        .selection
+        .queue
+        .entry(index)
+        .ok_or_else(|| format!("session: missing queue item {index}"))?;
+    let mut config = base.clone();
+    config.recording_dir = context.directory.to_string_lossy().into_owned();
+    config.session.name = format!("{:02}-{}", index + 1, entry.protocol().id);
+    let source = source::open(&config.source)?;
+    let runtime = Runtime::start(config.clone(), source, false)?;
+    if let Err(error) = runtime
+        .commands
+        .send(Command::StartRecording(RecordingRequest {
+            session: config.session.clone(),
+            directory: config.recording_dir.clone(),
+            create_directory: true,
+        }))
+    {
+        return Err(cleanup_recording_setup(runtime, error.to_string()));
     }
+    let request = match experiment_controller::Request::from_entry(entry) {
+        Ok(request) => request,
+        Err(error) => return Err(cleanup_recording_setup(runtime, error)),
+    };
+    let (controller, worker) = match experiment_controller::start(
+        request,
+        runtime.status.clone(),
+        runtime.commands.clone(),
+        runtime.stop.clone(),
+    ) {
+        Ok(started) => started,
+        Err(error) => return Err(cleanup_recording_setup(runtime, error)),
+    };
+    if let Err(error) = controller.commands.send(experiment::Control::Start) {
+        let _ = controller.commands.send(experiment::Control::Cancel(
+            "recording setup failed before experiment start".into(),
+        ));
+        let _ = worker.join();
+        return Err(cleanup_recording_setup(runtime, error.to_string()));
+    }
+    Ok(RecordingRun {
+        run_id,
+        index,
+        runtime,
+        controller,
+        worker,
+        ranges: BTreeMap::new(),
+    })
+}
+
+fn cleanup_recording_setup(runtime: Runtime, setup_error: String) -> String {
+    match runtime.shutdown() {
+        Ok(_) => setup_error,
+        Err(cleanup_error) => format!(
+            "{setup_error}; additionally failed to close recording runtime: {cleanup_error}"
+        ),
+    }
+}
+
+fn poll_recording(run: &mut RecordingRun, events: &mpsc::SyncSender<AppEvent>) -> Result<()> {
+    if let Some(subscription) = &run.runtime.subscription {
+        while let Ok(block) = subscription.try_recv() {
+            observe_ranges(&mut run.ranges, &block);
+            send_event(
+                events,
+                AppEvent::SignalBlock {
+                    run_id: run.run_id,
+                    block,
+                },
+                false,
+            );
+        }
+    }
+    let status = run
+        .runtime
+        .status
+        .lock()
+        .map_err(|_| "runtime status poisoned")?
+        .clone();
+    let snapshot = run
+        .controller
+        .snapshot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let event = if snapshot.status == experiment::Status::Ready {
+        AppEvent::ExperimentStarted {
+            run_id: run.run_id,
+            snapshot,
+        }
+    } else {
+        AppEvent::ExperimentSnapshot {
+            run_id: run.run_id,
+            snapshot,
+            recording_active: status.recording_active,
+            rate_hz: status.rate_hz,
+            lost_samples: status.lost_samples,
+            errors: status.errors,
+            ranges: run
+                .ranges
+                .iter()
+                .map(|(channel, (min, max))| (channel.clone(), *min, *max))
+                .collect(),
+        }
+    };
+    send_event(events, event, false);
+    Ok(())
+}
+
+fn start_replay(base: &Config, input: PathBuf, run_id: u64) -> Result<ReplayRun> {
+    let prepared =
+        storage::external::prepare(&input, &storage::external::Options::default(), base)?;
+    let metadata = storage::read_metadata(&prepared.path)?;
+    let mut config = metadata.config;
+    config.source.mode = "replay".into();
+    config.source.replay_path = prepared.path.to_string_lossy().into_owned();
+    config.source.replay_speed = base.source.replay_speed;
+    let source = source::open(&config.source)?;
+    let runtime = Runtime::start(config, source, false)?;
+    Ok(ReplayRun {
+        run_id,
+        runtime,
+        _prepared: prepared,
+    })
+}
+
+fn poll_replay(run: &mut ReplayRun, events: &mpsc::SyncSender<AppEvent>) -> Result<()> {
+    if let Some(subscription) = &run.runtime.subscription {
+        while let Ok(block) = subscription.try_recv() {
+            send_event(
+                events,
+                AppEvent::SignalBlock {
+                    run_id: run.run_id,
+                    block,
+                },
+                false,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn finish_recording(
+    run: RecordingRun,
+    context: &mut SessionRun,
+    events: &mpsc::SyncSender<AppEvent>,
+) -> Result<bool> {
+    let mut outcome = ExecutionOutcome {
+        warnings: if run.index == 0 {
+            std::mem::take(&mut context.preflight_warnings)
+        } else {
+            Vec::new()
+        },
+        ..ExecutionOutcome::default()
+    };
+    let status_before = run
+        .runtime
+        .status
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if status_before.fatal_error.is_none() {
+        let (reply, received) = mpsc::sync_channel(1);
+        let _ = run.runtime.commands.send(Command::FlushRecording(reply));
+        if let Ok(Err(error)) = received.recv_timeout(Duration::from_secs(5)) {
+            outcome.warnings.push(error);
+        }
+    }
+    outcome.recording_path = status_before
+        .recording
+        .as_ref()
+        .and_then(|raw| Path::new(raw).parent().map(Path::to_path_buf));
+    match run.worker.join() {
+        Ok(Ok(sidecar)) => outcome.sidecar_path = Some(sidecar),
+        Ok(Err(error)) => outcome.error = Some(error),
+        Err(_) => outcome.error = Some("experiment worker panicked".into()),
+    }
+    let shutdown = run.runtime.shutdown();
     match shutdown {
         Ok(status) => {
             if let Some(error) = status.fatal_error {
-                if outcome.error.is_none() {
-                    outcome.error = Some(error);
-                } else if !outcome.warnings.iter().any(|warning| warning == &error) {
-                    outcome.warnings.push(error);
-                }
+                outcome.error.get_or_insert(error);
+            }
+            if status.lost_samples > 0 || status.errors > 0 {
+                outcome.warnings.push(format!(
+                    "За время записи: пропуски {}, ошибки {}",
+                    status.lost_samples, status.errors
+                ));
             }
         }
         Err(error) => {
-            if outcome.error.is_none() {
-                outcome.error = Some(error);
-            } else {
-                outcome.warnings.push(error);
-            }
+            outcome.error.get_or_insert(error);
         }
+    };
+    context
+        .session
+        .commit_item(&context.directory, run.index, outcome)?;
+    let item = item_snapshot(context, run.index);
+    let failed = item.status == ItemStatus::Failed;
+    let next_name = context
+        .selection
+        .queue
+        .entry(run.index + 1)
+        .map(|entry| entry.protocol().display_name.clone());
+    send_event(
+        events,
+        AppEvent::SessionItemCommitted {
+            run_id: run.run_id,
+            item,
+            next_name,
+        },
+        true,
+    );
+    Ok(failed)
+}
+
+fn fail_session_start(context: &mut SessionRun, index: usize, error: String) -> Result<()> {
+    context.session.commit_item(
+        &context.directory,
+        index,
+        ExecutionOutcome {
+            error: Some(error),
+            ..ExecutionOutcome::default()
+        },
+    )
+}
+
+fn item_snapshot(context: &SessionRun, index: usize) -> SessionItemSnapshot {
+    let item = &context.session.experiments()[index];
+    let path = context.directory.join(item.relative_path());
+    SessionItemSnapshot {
+        name: item.name().into(),
+        status: item.status(),
+        completed_trials: item.completed_trials(),
+        total_trials: item.total_trials(),
+        recording_path: path.join("metadata.json").is_file().then_some(path),
+        warnings: item.warnings().to_vec(),
     }
-    outcome
+}
+
+fn finish_session_event(
+    context: &mut SessionRun,
+    run_id: u64,
+    events: &mpsc::SyncSender<AppEvent>,
+) -> Result<()> {
+    context.session.finish(&context.directory)?;
+    let items = (0..context.session.experiments().len())
+        .map(|index| item_snapshot(context, index))
+        .collect();
+    send_event(
+        events,
+        AppEvent::SessionFinished {
+            run_id,
+            directory: context.directory.clone(),
+            items,
+        },
+        true,
+    );
+    Ok(())
+}
+
+fn recording_path(context: &SessionRun, index: usize) -> Option<PathBuf> {
+    item_snapshot(context, index).recording_path
+}
+
+fn run_analysis(
+    config: &Config,
+    input: PathBuf,
+    output: PathBuf,
+    events: &mpsc::SyncSender<AppEvent>,
+) {
+    let result = analysis::analyze(
+        analysis::AnalysisInput { path: input },
+        analysis::AnalysisOptions {
+            output: Some(output),
+            config: Some(config.clone()),
+            ..analysis::AnalysisOptions::default()
+        },
+    );
+    match result {
+        Ok(bundle) => send_event(
+            events,
+            AppEvent::AnalysisFinished {
+                path: bundle.directory().to_path_buf(),
+            },
+            true,
+        ),
+        Err(message) => send_event(events, AppEvent::AnalysisFailed { message }, true),
+    }
 }
 
 #[cfg(test)]
@@ -617,18 +1089,16 @@ mod tests {
 
     #[test]
     fn readiness_distinguishes_waiting_warning_and_critical_states() {
-        assert_eq!(readiness(0, 8.0, false, false), Readiness::Waiting);
-        assert_eq!(readiness(20, 2.9, false, false), Readiness::Waiting);
-        assert_eq!(readiness(20, 3.0, false, false), Readiness::Ready);
-        assert_eq!(readiness(20, 3.0, false, true), Readiness::Warning);
-        assert_eq!(readiness(20, 3.0, true, false), Readiness::Critical);
-    }
-
-    #[test]
-    fn replay_and_analyze_actions_explain_the_required_input() {
-        assert!(external_action_guidance(UiAction::OpenReplay).contains("lemon run replay <INPUT>"));
-        assert!(
-            external_action_guidance(UiAction::OpenAnalyze).contains("lemon run analyze <INPUT>")
+        assert_eq!(readiness(0, 8.0, false, false), PreflightReadiness::Waiting);
+        assert_eq!(
+            readiness(20, 2.9, false, false),
+            PreflightReadiness::Waiting
+        );
+        assert_eq!(readiness(20, 3.0, false, false), PreflightReadiness::Ready);
+        assert_eq!(readiness(20, 3.0, false, true), PreflightReadiness::Warning);
+        assert_eq!(
+            readiness(20, 3.0, true, false),
+            PreflightReadiness::Critical
         );
     }
 
@@ -641,5 +1111,65 @@ mod tests {
 
         assert!(error.contains(&missing.display().to_string()));
         assert!(!error.contains("не существует или недоступен"));
+    }
+
+    #[test]
+    fn live_launch_failure_happens_before_dashboard_and_preserves_settings() {
+        let config = Config::default();
+        assert_eq!(config.source.mode, "synthetic");
+        let mut settings = Settings::default();
+        let original = settings.clone();
+        let error = run_dashboard(
+            &config,
+            DashboardRequest::Live,
+            &mut settings,
+            PathBuf::from("unused-settings.json"),
+            PathBuf::from("unused-plugins.json"),
+        )
+        .expect_err("synthetic config cannot open live dashboard");
+
+        assert!(error.contains("serial-конфигурацию"));
+        assert_eq!(settings, original);
+    }
+
+    #[test]
+    fn leaving_preflight_stops_temporary_runtime_and_emits_stopped() {
+        let (actions_tx, actions_rx) = mpsc::sync_channel(8);
+        let (events_tx, events_rx) = mpsc::sync_channel(64);
+        let worker =
+            std::thread::spawn(move || coordinator_loop(Config::default(), actions_rx, events_tx));
+        actions_tx
+            .send(UiAction::StartGuidedSession {
+                selection: Selection {
+                    queue: experiment::Queue::default(),
+                    root: std::env::temp_dir(),
+                    name: "preflight-test".into(),
+                },
+            })
+            .expect("start preflight");
+        let run_id = loop {
+            match events_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("preflight event")
+            {
+                AppEvent::PreflightStarted { run_id } => break run_id,
+                _ => continue,
+            }
+        };
+        actions_tx
+            .send(UiAction::ReturnToSaving)
+            .expect("stop preflight");
+        let stopped = loop {
+            match events_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("preflight stop event")
+            {
+                AppEvent::PreflightStopped { run_id: stopped } => break stopped,
+                _ => continue,
+            }
+        };
+        assert_eq!(stopped, run_id);
+        actions_tx.send(UiAction::Exit).expect("exit coordinator");
+        worker.join().expect("coordinator thread").expect("cleanup");
     }
 }

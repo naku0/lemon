@@ -117,35 +117,36 @@ def tui_run(config, exit_key, record):
     output = bytearray()
     try:
         wait_for(master, output, "Waveform")
-        os.write(master, b"6")
+        os.write(master, b"m\r")
         wait_for(master, output, "TUI FPS")
         os.write(master, b"\x1b[B" * 5 + b"\x1b[C")
         wait_for(master, output, "Light")
         os.write(master, b"s")
-        wait_for(master, output, "Settings saved")
+        wait_for(master, output, "Настройки сохранены")
         assert json.loads(prefs.read_text())["appearance"]["theme"] == "Light"
+        os.write(master, b"\x12")  # Ctrl+R requires confirmation; cancel it
+        wait_for(master, output, "Reset all settings")
+        os.write(master, b"n")
         os.write(master, b"?")
-        wait_for(master, output, "LEMON Help")
+        wait_for(master, output, "Справка LEMON")
         os.write(master, b"\x1b")
         hold(master, output, 0.2)
         assert proc.poll() is None
         assert not termios.tcgetattr(slave)[3] & termios.ICANON, "closing Help must keep TUI in raw mode"
-        os.write(master, b"\x12")  # Ctrl+R requires confirmation; cancel it
-        wait_for(master, output, "Reset all settings")
-        os.write(master, b"n2")
-        hold(master, output, 0.2)
-        os.write(master, b"7")
+        os.write(master, b"\x1b[B\r")
         wait_for(master, output, "Plugins — local registry")
-        os.write(master, b"8")
-        wait_for(master, output, "No experiment protocol is active")
+        os.write(master, b"\x1b")
+        wait_for(master, output, "Общее меню")
+        os.write(master, b"\x1b")
+        wait_for(master, output, "Waveform")
         os.write(master, b"2")
         if record:
             os.write(master, b"r")
             wait_for(master, output, "REC")
             # Default DSP needs 2 s filter warmup plus a 2 s FFT window.
             hold(master, output, 4.3)
-            os.write(master, b"mtest marker\r")
-            wait_for(master, output, "Marker saved")
+            os.write(master, b"m")
+            wait_for(master, output, "Общее меню недоступно")
             os.write(master, b" ")  # visualization pause must not pause recording
             wait_for(master, output, "PAUSED")
             hold(master, output, 0.3)
@@ -243,12 +244,12 @@ def main():
         assert len(rows) >= 625, len(rows)
         with (session / "events.csv").open() as f:
             events = list(csv.DictReader(f))
-        assert any(e["kind"] == "Marker" and e["text"] == "test marker" for e in events)
+        assert any(e["kind"] == "RecordingStarted" for e in events)
         replay = subprocess.run([str(BIN), "replay", str(session), "--headless", "--speed", "20", "--settings", str(tmp / "settings.json")],
                                 capture_output=True, timeout=8, env=ENV)
         assert replay.returncode == 0, replay.stderr
         assert f"samples={len(rows) * 2}".encode() in replay.stdout, replay.stdout
-        print(f"PASS LEMON: Settings/theme/save, Help/Esc, reset cancel, eight screens including Plugins/Experiment, band history, marker, pause, exit confirmation; {len(rows)} raw rows; replay exact sample count")
+        print(f"PASS LEMON: standalone Settings/Plugins/Help, five signal dashboard tabs, active-recording menu guard, band history, pause and exit confirmation; {len(rows)} raw rows; replay exact sample count")
         (tmp / "settings.json").unlink()  # each run starts with the documented default theme
         tui_run(path, b"\x03", False)
         print("PASS TUI Ctrl+C: raw mode, alternate screen and cursor restored")

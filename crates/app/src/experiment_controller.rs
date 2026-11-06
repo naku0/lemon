@@ -18,6 +18,11 @@ pub struct Request {
     headless: bool,
 }
 
+pub struct Handle {
+    pub snapshot: Arc<Mutex<experiment::Snapshot>>,
+    pub commands: SyncSender<experiment::Control>,
+}
+
 impl Request {
     pub fn from_entry(entry: &experiment::Entry) -> Result<Self> {
         Ok(Self {
@@ -63,7 +68,7 @@ pub fn start(
     runtime_status: Arc<Mutex<RuntimeStatus>>,
     runtime_commands: SyncSender<Command>,
     stop: Arc<AtomicBool>,
-) -> Result<(tui::ExperimentUi, JoinHandle<Result<PathBuf>>)> {
+) -> Result<(Handle, JoinHandle<Result<PathBuf>>)> {
     let engine = experiment::Engine::new(request.protocol.clone(), request.plan.clone())?;
     let snapshot = Arc::new(Mutex::new(engine.snapshot()));
     let snapshot_worker = snapshot.clone();
@@ -73,8 +78,7 @@ pub fn start(
             .try_send(experiment::Control::Start)
             .map_err(|e| format!("experiment/start: {e}"))?;
     }
-    let ui = tui::ExperimentUi {
-        managed_session: false,
+    let handle = Handle {
         snapshot,
         commands: control_tx,
     };
@@ -271,7 +275,7 @@ pub fn start(
         }
         result
     });
-    Ok((ui, worker))
+    Ok((handle, worker))
 }
 
 #[cfg(test)]

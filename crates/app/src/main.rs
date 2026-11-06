@@ -484,7 +484,14 @@ fn run() -> Result<()> {
             runtime.commands.clone(),
             runtime.stop.clone(),
         )?;
-        (Some(ui), Some(worker))
+        (
+            Some(tui::ExperimentUi {
+                managed_session: false,
+                snapshot: ui.snapshot,
+                commands: ui.commands,
+            }),
+            Some(worker),
+        )
     } else {
         (None, None)
     };
@@ -613,6 +620,7 @@ fn run() -> Result<()> {
                     presentation: cli::terminal_presentation(&cli)
                         .unwrap_or(TerminalPresentation::Alternate),
                     guided: None,
+                    return_to_home: false,
                 },
             ) {
                 Ok(updated) => {

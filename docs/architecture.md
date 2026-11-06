@@ -50,18 +50,29 @@ CLI остаётся тонким адаптером `RunAction::Study`.
 проверкой итогового sidecar, переносом каталога записи и атомарным session manifest.
 `app` передаёт ему единый `ExecutionOutcome` и не редактирует `SessionItem` напрямую.
 `experiment::semantic` нормализует v2 в совместимый trial plan.
-Основной `tui::View` владеет состояниями Home, Program, Saving и FolderPicker. Они
-используют один renderer, event loop и terminal lifecycle; файловые операции проходят
-через `FolderAccess`, конкретный адаптер которого находится в `app`. Legacy
-`tui::experiment_library::Screen` пока обслуживает только preflight, переходы между
-заданиями и summary через отдельный polling loop. Их перенос в основной `View`
-остаётся следующим Runtime-этапом. `app::interactive` координирует preflight,
-отдельные runtime/записи и переходы между экспериментами; этот слой не владеет
-session storage. Основной экран задания отделён от диагностических графиков.
+Основной `tui::View` владеет UI-состояниями Home, Program, Saving, FolderPicker,
+Preflight, Experiment, SignalDiagnostics, BetweenExperiments и SessionSummary. Весь
+guided-маршрут использует один renderer, event loop и terminal lifecycle. TUI выдаёт
+типизированные `UiAction`, а фоновый координатор `app::interactive` возвращает
+`AppEvent` с монотонным `run_id`; события закрытого Runtime отбрасываются. Координатор
+открывает и закрывает отдельные preflight/recording Runtime, а файловые операции
+проводника проходят через `FolderAccess`. `experiment` по-прежнему владеет session
+storage и применяет единый `ExecutionOutcome`. Основной экран задания отделён от
+диагностики Raw-потока.
 
 Terminal lifecycle задаётся явной политикой `TerminalPresentation`: guided-запуск
 использует `Inline`, обычные dashboard и direct experiment — `Alternate`, headless и
 offline-команды не создают TUI. `--config` меняет acquisition/DSP, но не presentation.
 Оба TUI-режима используют RAII cleanup для raw mode, cursor и terminal styling.
+
+Оболочка TUI разделяет три явные поверхности. `Home` запускает пользовательские
+сценарии без Runtime, `ServiceState` показывает общее меню, Settings, Plugins, Help и
+About с типизированным `ReturnContext`, а signal dashboard существует только рядом с
+успешно запущенным live/replay/demo Runtime. Переход Home → Dashboard выполняет
+`app::interactive`: inline lifecycle завершается, Runtime проверяется, затем открывается
+alternate dashboard. Ошибка запуска возвращает ту же форму Home с сохранённым request
+и исходным сообщением. Settings/Plugins не входят в список dashboard tabs и не создают
+synthetic Runtime. Возврат из dashboard сначала выполняет `Runtime::shutdown`, после
+чего заново открывает чистый inline Home в том же процессе.
 
 Общий `processing::windows` формирует принятие и исключение кандидатов для `analysis` и Mu-плагина. Буфер ограничен одним окном; незавершённый хвост выдаётся один раз. Сброс непрерывности очищает опорное Raw, а сброс после Outlier/Saturation сохраняет его. Новая семантика отмечена DSP v3 / windowing v1 без изменения файлового формата AnalysisBundle v2.

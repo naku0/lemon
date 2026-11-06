@@ -13,9 +13,7 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-pub use experiment_library::{
-    revise_saving, ActiveConfiguration, HomeChoice, Screen as SessionScreen, Selection,
-};
+pub use experiment_library::Selection;
 use history::BandHistory;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use settings::{Settings, WaveMode};
@@ -25,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::SyncSender,
+        mpsc::{Receiver, SyncSender},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -42,6 +40,9 @@ pub struct UiOptions {
     pub experiment: Option<ExperimentUi>,
     pub presentation: TerminalPresentation,
     pub guided: Option<GuidedOptions>,
+    /// Dashboard opened by the interactive Home returns to Home on `Esc`.
+    /// Direct CLI dashboards keep their existing exit behaviour.
+    pub return_to_home: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +78,138 @@ pub struct ExperimentUi {
 
 pub enum UiAction {
     StartGuidedSession { selection: Selection },
-    OpenReplay,
-    OpenAnalyze,
+    ReturnToSaving,
+    StartRecording,
+    PauseResumeExperiment,
+    CancelExperiment,
+    ContinueQueue,
+    FinishSession,
+    ReplayInput(PathBuf),
+    AnalyzeInput { input: PathBuf, output: PathBuf },
+    ReplaySessionItem(usize),
+    AnalyzeSessionItem(usize),
+    LaunchDashboard(DashboardRequest),
+    ReturnHome,
     OpenPlugins,
     OpenSettings,
     Exit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DashboardRequest {
+    Live,
+    Replay(PathBuf),
+    Demo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardMode {
+    Live,
+    Replay,
+    Demo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnContext {
+    Home,
+    Dashboard { mode: DashboardMode },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightReadiness {
+    Waiting,
+    Ready,
+    Warning,
+    Critical,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreflightSnapshot {
+    pub run_id: u64,
+    pub readiness: PreflightReadiness,
+    pub source: String,
+    pub ports: Vec<String>,
+    pub channels: Vec<String>,
+    pub nominal_rate_hz: f64,
+    pub actual_rate_hz: f64,
+    pub received_samples: u64,
+    pub lost_samples: u64,
+    pub errors: u64,
+    pub ranges: Vec<(String, f64, f64)>,
+    pub warnings: Vec<String>,
+    pub fatal_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionItemSnapshot {
+    pub name: String,
+    pub status: experiment::ItemStatus,
+    pub completed_trials: usize,
+    pub total_trials: usize,
+    pub recording_path: Option<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    PreflightStarted {
+        run_id: u64,
+    },
+    PreflightSnapshot(PreflightSnapshot),
+    PreflightStopped {
+        run_id: u64,
+    },
+    OperationFailed {
+        run_id: u64,
+        message: String,
+    },
+    ExperimentStarted {
+        run_id: u64,
+        snapshot: experiment::Snapshot,
+    },
+    ExperimentSnapshot {
+        run_id: u64,
+        snapshot: experiment::Snapshot,
+        recording_active: bool,
+        rate_hz: f64,
+        lost_samples: u64,
+        errors: u64,
+        ranges: Vec<(String, f64, f64)>,
+    },
+    SignalBlock {
+        run_id: u64,
+        block: Arc<ProcessedSignalBlock>,
+    },
+    SessionItemCommitted {
+        run_id: u64,
+        item: SessionItemSnapshot,
+        next_name: Option<String>,
+    },
+    SessionFinished {
+        run_id: u64,
+        directory: PathBuf,
+        items: Vec<SessionItemSnapshot>,
+    },
+    AnalysisFinished {
+        path: PathBuf,
+    },
+    AnalysisFailed {
+        message: String,
+    },
+    ReplayStarted {
+        run_id: u64,
+        path: PathBuf,
+    },
+    ReplayFinished {
+        run_id: u64,
+        message: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct GuidedBridge {
+    pub actions: SyncSender<UiAction>,
+    pub events: Arc<Mutex<Receiver<AppEvent>>>,
 }
 
 pub struct UiExit {
@@ -96,6 +224,14 @@ pub struct GuidedOptions {
     pub demo: bool,
     pub configuration: ActiveConfigurationOwned,
     pub folder_access: Arc<dyn FolderAccess>,
+    pub bridge: GuidedBridge,
+    pub dashboard_resume: Option<DashboardResume>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DashboardResume {
+    pub request: DashboardRequest,
+    pub message: String,
 }
 
 pub trait FolderAccess: Send + Sync {
@@ -236,6 +372,9 @@ struct View {
     plugin_selection: usize,
     experiment: Option<ExperimentUi>,
     guided: Option<GuidedState>,
+    service: Option<ServiceState>,
+    return_to_home: bool,
+    dashboard_mode: DashboardMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,8 +383,33 @@ enum GuidedPage {
     Program,
     Saving,
     FolderPicker,
-    Plugins,
+    Preflight,
+    Experiment,
+    Diagnostics,
+    BetweenExperiments,
+    Summary,
+    HomeReplayInput,
+    HomeAnalyzeInput,
+    HomeLiveSetup,
+    HomeDemoSetup,
+    AnalysisResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServicePage {
+    Menu,
     Settings,
+    Plugins,
+    Help,
+    About,
+}
+
+struct ServiceState {
+    page: ServicePage,
+    return_context: ReturnContext,
+    selection: usize,
+    settings_snapshot: Settings,
+    confirm_unsaved: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +433,24 @@ struct GuidedState {
     folder_entries: Vec<PathBuf>,
     message: String,
     editing: Option<GuidedEdit>,
+    active_run_id: Option<u64>,
+    pending: bool,
+    preflight: Option<PreflightSnapshot>,
+    experiment: Option<experiment::Snapshot>,
+    recording_active: bool,
+    runtime_rate_hz: f64,
+    runtime_lost: u64,
+    runtime_errors: u64,
+    runtime_ranges: Vec<(String, f64, f64)>,
+    completed_item: Option<SessionItemSnapshot>,
+    next_name: Option<String>,
+    summary_directory: Option<PathBuf>,
+    summary_items: Vec<SessionItemSnapshot>,
+    summary_selection: usize,
+    diagnostics_return: GuidedPage,
+    replay_active: bool,
+    finish_confirmation: bool,
+    analysis_result: Option<PathBuf>,
 }
 
 impl GuidedState {
@@ -291,9 +473,183 @@ enum GuidedEdit {
     Name(String),
     Path(String),
     FolderName(String),
+    ReplayPath(String),
+    AnalyzeInput(String),
+    AnalyzeOutput { input: PathBuf, value: String },
 }
 impl View {
+    fn apply_app_event(&mut self, event: AppEvent) {
+        let event = match event {
+            AppEvent::SignalBlock { run_id, block } => {
+                if self.guided.as_ref().and_then(|state| state.active_run_id) == Some(run_id) {
+                    self.accept(block);
+                }
+                return;
+            }
+            event => event,
+        };
+        let Some(state) = &mut self.guided else {
+            return;
+        };
+        let event_run_id = match &event {
+            AppEvent::PreflightStarted { run_id }
+            | AppEvent::PreflightStopped { run_id }
+            | AppEvent::OperationFailed { run_id, .. }
+            | AppEvent::ExperimentStarted { run_id, .. }
+            | AppEvent::ExperimentSnapshot { run_id, .. }
+            | AppEvent::SessionItemCommitted { run_id, .. }
+            | AppEvent::SessionFinished { run_id, .. } => Some(*run_id),
+            AppEvent::PreflightSnapshot(snapshot) => Some(snapshot.run_id),
+            AppEvent::SignalBlock { run_id, .. } => Some(*run_id),
+            AppEvent::ReplayStarted { run_id, .. } | AppEvent::ReplayFinished { run_id, .. } => {
+                Some(*run_id)
+            }
+            AppEvent::AnalysisFinished { .. } | AppEvent::AnalysisFailed { .. } => None,
+        };
+        if let (Some(active), Some(incoming)) = (state.active_run_id, event_run_id) {
+            let opens_generation = matches!(
+                event,
+                AppEvent::PreflightStarted { .. }
+                    | AppEvent::ExperimentStarted { .. }
+                    | AppEvent::ReplayStarted { .. }
+                    | AppEvent::OperationFailed { .. }
+            );
+            if (opens_generation && incoming < active) || (!opens_generation && incoming != active)
+            {
+                return;
+            }
+        }
+        match event {
+            AppEvent::PreflightStarted { run_id } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.page = GuidedPage::Preflight;
+                state.message = "Ожидание данных".into();
+            }
+            AppEvent::PreflightSnapshot(snapshot) => {
+                state.active_run_id = Some(snapshot.run_id);
+                state.pending = false;
+                state.preflight = Some(snapshot);
+            }
+            AppEvent::PreflightStopped { run_id } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.page = GuidedPage::Saving;
+            }
+            AppEvent::OperationFailed { run_id, message } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.message = message;
+                if matches!(state.page, GuidedPage::Experiment | GuidedPage::Diagnostics) {
+                    state.page = GuidedPage::Summary;
+                }
+            }
+            AppEvent::ExperimentStarted { run_id, snapshot } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.experiment = Some(snapshot);
+                state.page = GuidedPage::Experiment;
+            }
+            AppEvent::ExperimentSnapshot {
+                run_id,
+                snapshot,
+                recording_active,
+                rate_hz,
+                lost_samples,
+                errors,
+                ranges,
+            } => {
+                state.active_run_id = Some(run_id);
+                state.experiment = Some(snapshot);
+                state.recording_active = recording_active;
+                state.runtime_rate_hz = rate_hz;
+                state.runtime_lost = lost_samples;
+                state.runtime_errors = errors;
+                state.runtime_ranges = ranges;
+            }
+            AppEvent::SignalBlock { .. } => unreachable!("signal blocks return above"),
+            AppEvent::SessionItemCommitted {
+                run_id,
+                item,
+                next_name,
+            } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.completed_item = Some(item);
+                state.next_name = next_name;
+                state.page = GuidedPage::BetweenExperiments;
+            }
+            AppEvent::SessionFinished {
+                run_id,
+                directory,
+                items,
+            } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.summary_directory = Some(directory);
+                state.summary_items = items;
+                state.summary_selection = 0;
+                state.page = GuidedPage::Summary;
+            }
+            AppEvent::AnalysisFinished { path } => {
+                state.pending = false;
+                state.message = format!("AnalysisBundle создан: {}", path.display());
+                state.analysis_result = Some(path);
+                state.page = GuidedPage::AnalysisResult;
+            }
+            AppEvent::AnalysisFailed { message } => {
+                state.pending = false;
+                state.message = format!("Анализ не выполнен: {message}");
+                state.analysis_result = None;
+                state.page = GuidedPage::AnalysisResult;
+            }
+            AppEvent::ReplayStarted { run_id, path } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.diagnostics_return = if state.summary_items.is_empty() {
+                    GuidedPage::Home
+                } else {
+                    GuidedPage::Summary
+                };
+                state.page = GuidedPage::Diagnostics;
+                state.replay_active = true;
+                state.message = format!("Воспроизведение: {}", path.display());
+            }
+            AppEvent::ReplayFinished { run_id, message } => {
+                state.active_run_id = Some(run_id);
+                state.pending = false;
+                state.replay_active = false;
+                state.message = message;
+            }
+        }
+    }
+
+    fn reset_guided_home(&mut self) {
+        if let Some(state) = &mut self.guided {
+            state.page = GuidedPage::Home;
+            state.queue = experiment::Queue::default();
+            state.message.clear();
+            state.preflight = None;
+            state.experiment = None;
+            state.completed_item = None;
+            state.next_name = None;
+            state.summary_directory = None;
+            state.summary_items.clear();
+            state.active_run_id = None;
+            state.pending = false;
+            state.replay_active = false;
+            state.finish_confirmation = false;
+            state.analysis_result = None;
+        }
+    }
+
     fn new(config: &Config, options: UiOptions) -> Self {
+        let return_to_home = options.return_to_home;
+        let dashboard_mode = match config.source.mode.as_str() {
+            "serial" | "serial-test" => DashboardMode::Live,
+            "replay" => DashboardMode::Replay,
+            _ => DashboardMode::Demo,
+        };
         let plugin_registry_path = options.plugin_registry_path.clone();
         let (plugins, registry_error) = match plugins::Platform::open(&plugin_registry_path) {
             Ok(platform) => (platform.list(), None),
@@ -312,7 +668,7 @@ impl View {
             page: if options.experiment.is_some() {
                 7
             } else {
-                options.settings.general.start_tab
+                options.settings.general.start_tab.min(4)
             },
             paused: false,
             settings: options.settings,
@@ -352,29 +708,92 @@ impl View {
             plugin_registry_path,
             plugin_selection: 0,
             experiment: options.experiment,
-            guided: options.guided.map(|guided| GuidedState {
-                page: GuidedPage::Home,
-                root: guided.output_root.clone(),
-                name: if guided.demo {
-                    "demo-session".into()
-                } else {
-                    "eeg-session".into()
-                },
-                entries: experiment::discover(&guided.protocols_directory)
-                    .map(|(entries, _)| entries)
-                    .unwrap_or_default(),
-                warnings: experiment::discover(&guided.protocols_directory)
-                    .map(|(_, warnings)| warnings)
-                    .unwrap_or_default(),
-                options: guided,
-                queue: experiment::Queue::default(),
-                library_selection: 0,
-                session_selection: 0,
-                focus: GuidedFocus::Library,
-                folder_selection: 0,
-                folder_entries: Vec::new(),
-                message: String::new(),
-                editing: None,
+            service: None,
+            return_to_home,
+            dashboard_mode,
+            guided: options.guided.map(|guided| {
+                let (page, root, message, editing) = match guided.dashboard_resume.as_ref() {
+                    Some(DashboardResume {
+                        request: DashboardRequest::Live,
+                        message,
+                    }) => (
+                        GuidedPage::HomeLiveSetup,
+                        guided.output_root.clone(),
+                        message.clone(),
+                        None,
+                    ),
+                    Some(DashboardResume {
+                        request: DashboardRequest::Replay(path),
+                        message,
+                    }) => (
+                        GuidedPage::HomeReplayInput,
+                        if path.is_dir() {
+                            path.clone()
+                        } else {
+                            path.parent()
+                                .map_or_else(|| guided.output_root.clone(), Path::to_path_buf)
+                        },
+                        message.clone(),
+                        Some(GuidedEdit::ReplayPath(path.display().to_string())),
+                    ),
+                    Some(DashboardResume {
+                        request: DashboardRequest::Demo,
+                        message,
+                    }) => (
+                        GuidedPage::HomeDemoSetup,
+                        guided.output_root.clone(),
+                        message.clone(),
+                        None,
+                    ),
+                    None => (
+                        GuidedPage::Home,
+                        guided.output_root.clone(),
+                        String::new(),
+                        None,
+                    ),
+                };
+                GuidedState {
+                    page,
+                    root,
+                    name: if guided.demo {
+                        "demo-session".into()
+                    } else {
+                        "eeg-session".into()
+                    },
+                    entries: experiment::discover(&guided.protocols_directory)
+                        .map(|(entries, _)| entries)
+                        .unwrap_or_default(),
+                    warnings: experiment::discover(&guided.protocols_directory)
+                        .map(|(_, warnings)| warnings)
+                        .unwrap_or_default(),
+                    options: guided,
+                    queue: experiment::Queue::default(),
+                    library_selection: 0,
+                    session_selection: 0,
+                    focus: GuidedFocus::Library,
+                    folder_selection: 0,
+                    folder_entries: Vec::new(),
+                    message,
+                    editing,
+                    active_run_id: None,
+                    pending: false,
+                    preflight: None,
+                    experiment: None,
+                    recording_active: false,
+                    runtime_rate_hz: 0.0,
+                    runtime_lost: 0,
+                    runtime_errors: 0,
+                    runtime_ranges: Vec::new(),
+                    completed_item: None,
+                    next_name: None,
+                    summary_directory: None,
+                    summary_items: Vec::new(),
+                    summary_selection: 0,
+                    diagnostics_return: GuidedPage::Experiment,
+                    replay_active: false,
+                    finish_confirmation: false,
+                    analysis_result: None,
+                }
             }),
         }
     }
@@ -472,10 +891,21 @@ impl View {
     }
 
     fn guided_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
         let state = self.guided.as_mut()?;
         if let Some(editing) = &mut state.editing {
             match key.code {
-                KeyCode::Esc => state.editing = None,
+                KeyCode::Esc => {
+                    state.editing = None;
+                    if matches!(
+                        state.page,
+                        GuidedPage::HomeReplayInput | GuidedPage::HomeAnalyzeInput
+                    ) {
+                        state.page = GuidedPage::Home;
+                    }
+                }
                 KeyCode::Enter => {
                     let value = match state.editing.take()? {
                         GuidedEdit::Name(value) => {
@@ -500,6 +930,28 @@ impl View {
                             }
                             return None;
                         }
+                        GuidedEdit::ReplayPath(value) => {
+                            state.editing = None;
+                            let input = PathBuf::from(value);
+                            return Some(UiAction::LaunchDashboard(DashboardRequest::Replay(
+                                input,
+                            )));
+                        }
+                        GuidedEdit::AnalyzeInput(value) => {
+                            state.editing = Some(GuidedEdit::AnalyzeOutput {
+                                input: PathBuf::from(value),
+                                value: "analysis".into(),
+                            });
+                            return None;
+                        }
+                        GuidedEdit::AnalyzeOutput { input, value } => {
+                            state.editing = None;
+                            state.pending = true;
+                            return Some(UiAction::AnalyzeInput {
+                                input,
+                                output: PathBuf::from(value),
+                            });
+                        }
                     };
                     let path = PathBuf::from(value);
                     match state.options.folder_access.validate_directory(&path) {
@@ -513,7 +965,10 @@ impl View {
                 KeyCode::Backspace => match editing {
                     GuidedEdit::Name(value)
                     | GuidedEdit::Path(value)
-                    | GuidedEdit::FolderName(value) => {
+                    | GuidedEdit::FolderName(value)
+                    | GuidedEdit::ReplayPath(value)
+                    | GuidedEdit::AnalyzeInput(value)
+                    | GuidedEdit::AnalyzeOutput { value, .. } => {
                         value.pop();
                     }
                 },
@@ -521,10 +976,39 @@ impl View {
                 {
                     GuidedEdit::Name(value)
                     | GuidedEdit::Path(value)
-                    | GuidedEdit::FolderName(value) => value.push(c),
+                    | GuidedEdit::FolderName(value)
+                    | GuidedEdit::ReplayPath(value)
+                    | GuidedEdit::AnalyzeInput(value)
+                    | GuidedEdit::AnalyzeOutput { value, .. } => value.push(c),
                 },
                 _ => {}
             }
+            return None;
+        }
+        if matches!(key.code, KeyCode::Char('m' | 'M')) {
+            if matches!(state.page, GuidedPage::Experiment | GuidedPage::Diagnostics) {
+                state.message =
+                    "Общее меню недоступно во время эксперимента. Используйте паузу, диагностику или безопасную остановку."
+                        .into();
+            } else if state.page == GuidedPage::Home {
+                self.service = Some(ServiceState {
+                    page: ServicePage::Menu,
+                    return_context: ReturnContext::Home,
+                    selection: 0,
+                    settings_snapshot: self.settings.clone(),
+                    confirm_unsaved: false,
+                });
+            }
+            return None;
+        }
+        if matches!(key.code, KeyCode::Char('?')) && state.page == GuidedPage::Home {
+            self.service = Some(ServiceState {
+                page: ServicePage::Help,
+                return_context: ReturnContext::Home,
+                selection: 0,
+                settings_snapshot: self.settings.clone(),
+                confirm_unsaved: false,
+            });
             return None;
         }
         match state.page {
@@ -533,53 +1017,68 @@ impl View {
                 KeyCode::Down => state.library_selection = (state.library_selection + 1).min(4),
                 KeyCode::Enter => match state.library_selection {
                     0 => state.page = GuidedPage::Program,
-                    1 => return Some(UiAction::OpenReplay),
-                    2 => return Some(UiAction::OpenAnalyze),
+                    1 => state.page = GuidedPage::HomeLiveSetup,
+                    2 => {
+                        state.page = GuidedPage::HomeReplayInput;
+                        state.open_folder(state.root.clone());
+                    }
                     3 => {
-                        state.page = GuidedPage::Plugins;
-                        self.page = 6;
+                        state.page = GuidedPage::HomeAnalyzeInput;
+                        state.open_folder(state.root.clone());
                     }
-                    4 => {
-                        state.page = GuidedPage::Settings;
-                        self.page = 5;
-                    }
+                    4 => state.page = GuidedPage::HomeDemoSetup,
                     _ => {}
                 },
                 KeyCode::Esc | KeyCode::Char('q' | 'Q') => return Some(UiAction::Exit),
                 _ => {}
             },
             GuidedPage::Program => match key.code {
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::BackTab => {
                     state.focus = match state.focus {
                         GuidedFocus::Library => GuidedFocus::Session,
                         GuidedFocus::Session => GuidedFocus::Library,
                     }
                 }
-                KeyCode::Up => match state.focus {
-                    GuidedFocus::Library => {
-                        state.library_selection = state.library_selection.saturating_sub(1)
+                KeyCode::Up if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match state.focus {
+                        GuidedFocus::Library => {
+                            state.library_selection = state.library_selection.saturating_sub(1)
+                        }
+                        GuidedFocus::Session => {
+                            state.session_selection = state.session_selection.saturating_sub(1)
+                        }
                     }
-                    GuidedFocus::Session => {
-                        state.session_selection = state.session_selection.saturating_sub(1)
+                }
+                KeyCode::Down if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match state.focus {
+                        GuidedFocus::Library => {
+                            state.library_selection = (state.library_selection + 1)
+                                .min(state.entries.len().saturating_sub(1))
+                        }
+                        GuidedFocus::Session => {
+                            state.session_selection = (state.session_selection + 1)
+                                .min(state.queue.len().saturating_sub(1))
+                        }
                     }
-                },
-                KeyCode::Down => match state.focus {
-                    GuidedFocus::Library => {
-                        state.library_selection =
-                            (state.library_selection + 1).min(state.entries.len().saturating_sub(1))
-                    }
-                    GuidedFocus::Session => {
-                        state.session_selection =
-                            (state.session_selection + 1).min(state.queue.len().saturating_sub(1))
-                    }
-                },
+                }
                 KeyCode::Enter if state.focus == GuidedFocus::Library => {
                     if let Some(entry) = state.entries.get(state.library_selection).cloned() {
                         state.queue.add(entry);
                         state.message = "Задание добавлено в программу сессии.".into();
                     }
                 }
-                KeyCode::Delete | KeyCode::Backspace if state.focus == GuidedFocus::Session => {
+                KeyCode::Enter if state.focus == GuidedFocus::Session => {
+                    if state.queue.is_empty() {
+                        state.message = "Чтобы продолжить, добавьте хотя бы одно задание.".into();
+                        state.focus = GuidedFocus::Library;
+                    } else {
+                        state.page = GuidedPage::Saving;
+                        state.message.clear();
+                    }
+                }
+                KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('x' | 'X')
+                    if state.focus == GuidedFocus::Session =>
+                {
                     if !state.queue.is_empty() {
                         state.queue.remove(state.session_selection);
                         state.session_selection = state
@@ -588,17 +1087,22 @@ impl View {
                         state.message = "Задание удалено из программы сессии.".into();
                     }
                 }
-                KeyCode::PageUp
-                    if state.focus == GuidedFocus::Session && state.session_selection > 0 =>
+                KeyCode::PageUp | KeyCode::Char('[') | KeyCode::Up
+                    if state.focus == GuidedFocus::Session
+                        && state.session_selection > 0
+                        && (matches!(key.code, KeyCode::PageUp | KeyCode::Char('['))
+                            || key.modifiers.contains(KeyModifiers::CONTROL)) =>
                 {
                     state
                         .queue
                         .move_item(state.session_selection, state.session_selection - 1);
                     state.session_selection -= 1;
                 }
-                KeyCode::PageDown
+                KeyCode::PageDown | KeyCode::Char(']') | KeyCode::Down
                     if state.focus == GuidedFocus::Session
-                        && state.session_selection + 1 < state.queue.len() =>
+                        && state.session_selection + 1 < state.queue.len()
+                        && (matches!(key.code, KeyCode::PageDown | KeyCode::Char(']'))
+                            || key.modifiers.contains(KeyModifiers::CONTROL)) =>
                 {
                     state
                         .queue
@@ -614,6 +1118,9 @@ impl View {
                     }
                 }
                 KeyCode::Esc | KeyCode::Left => state.page = GuidedPage::Home,
+                KeyCode::Char('?') => {
+                    state.message = "Библиотека: Enter добавляет задание. В этой сессии: Enter продолжает; Ctrl+↑/↓ или [/] меняют порядок; Backspace/X удаляет.".into();
+                }
                 _ => {}
             },
             GuidedPage::Saving => match key.code {
@@ -632,6 +1139,9 @@ impl View {
                         } else {
                             "Папка доступна для записи.".into()
                         };
+                        state.page = GuidedPage::Preflight;
+                        state.pending = true;
+                        state.message = "Подготовка проверки оборудования…".into();
                         return Some(UiAction::StartGuidedSession {
                             selection: Selection {
                                 queue: std::mem::take(&mut state.queue),
@@ -671,21 +1181,341 @@ impl View {
                 KeyCode::Esc => state.page = GuidedPage::Saving,
                 _ => {}
             },
-            GuidedPage::Plugins | GuidedPage::Settings => {}
+            GuidedPage::Preflight => match key.code {
+                KeyCode::Enter if !state.pending => {
+                    let can_start = state.preflight.as_ref().is_some_and(|snapshot| {
+                        matches!(
+                            snapshot.readiness,
+                            PreflightReadiness::Ready | PreflightReadiness::Warning
+                        )
+                    });
+                    if can_start {
+                        state.pending = true;
+                        state.message = "Подготовка записи…".into();
+                        return Some(UiAction::StartRecording);
+                    }
+                }
+                KeyCode::Char('d' | 'D') if !state.pending => {
+                    state.diagnostics_return = GuidedPage::Preflight;
+                    state.page = GuidedPage::Diagnostics
+                }
+                KeyCode::Esc | KeyCode::Left if !state.pending => {
+                    state.pending = true;
+                    return Some(UiAction::ReturnToSaving);
+                }
+                _ => {}
+            },
+            GuidedPage::Experiment => match key.code {
+                KeyCode::Char('d' | 'D') => {
+                    state.diagnostics_return = GuidedPage::Experiment;
+                    state.page = GuidedPage::Diagnostics;
+                }
+                KeyCode::Char(' ') => return Some(UiAction::PauseResumeExperiment),
+                KeyCode::Esc => return Some(UiAction::CancelExperiment),
+                _ => {}
+            },
+            GuidedPage::Diagnostics => match key.code {
+                KeyCode::Char('d' | 'D') | KeyCode::Esc => state.page = state.diagnostics_return,
+                _ => {}
+            },
+            GuidedPage::BetweenExperiments => match key.code {
+                KeyCode::Enter if !state.pending && state.next_name.is_some() => {
+                    state.finish_confirmation = false;
+                    state.pending = true;
+                    return Some(UiAction::ContinueQueue);
+                }
+                KeyCode::Char('f' | 'F') if !state.pending => {
+                    if state.finish_confirmation {
+                        state.pending = true;
+                        state.finish_confirmation = false;
+                        return Some(UiAction::FinishSession);
+                    }
+                    state.finish_confirmation = true;
+                    state.message = "Нажмите F ещё раз: созданные записи сохранятся, оставшиеся задания не будут запущены.".into();
+                }
+                KeyCode::Esc => {
+                    state.finish_confirmation = false;
+                    state.message.clear();
+                }
+                _ => {}
+            },
+            GuidedPage::Summary => match key.code {
+                KeyCode::Up => state.summary_selection = state.summary_selection.saturating_sub(1),
+                KeyCode::Down => {
+                    state.summary_selection = (state.summary_selection + 1)
+                        .min(state.summary_items.len().saturating_sub(1))
+                }
+                KeyCode::Char('o' | 'O') if !state.pending => {
+                    if state
+                        .summary_items
+                        .get(state.summary_selection)
+                        .and_then(|item| item.recording_path.as_ref())
+                        .is_some()
+                    {
+                        state.pending = true;
+                        return Some(UiAction::ReplaySessionItem(state.summary_selection));
+                    }
+                    state.message = "Запись недоступна".into();
+                }
+                KeyCode::Char('a' | 'A') if !state.pending => {
+                    if state
+                        .summary_items
+                        .get(state.summary_selection)
+                        .and_then(|item| item.recording_path.as_ref())
+                        .is_some()
+                    {
+                        state.pending = true;
+                        return Some(UiAction::AnalyzeSessionItem(state.summary_selection));
+                    }
+                    state.message = "Запись недоступна".into();
+                }
+                KeyCode::Enter => {
+                    self.reset_guided_home();
+                    return Some(UiAction::ReturnHome);
+                }
+                KeyCode::Esc => return Some(UiAction::Exit),
+                _ => {}
+            },
+            GuidedPage::HomeReplayInput | GuidedPage::HomeAnalyzeInput => match key.code {
+                KeyCode::Up => state.folder_selection = state.folder_selection.saturating_sub(1),
+                KeyCode::Down => {
+                    state.folder_selection = (state.folder_selection + 1)
+                        .min(state.folder_entries.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if let Some(path) = state.folder_entries.get(state.folder_selection).cloned() {
+                        state.open_folder(path);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(parent) = state.root.parent().map(Path::to_path_buf) {
+                        state.open_folder(parent);
+                    }
+                }
+                KeyCode::Char('p' | 'P') => {
+                    state.editing = Some(if state.page == GuidedPage::HomeReplayInput {
+                        GuidedEdit::ReplayPath(state.root.display().to_string())
+                    } else {
+                        GuidedEdit::AnalyzeInput(state.root.display().to_string())
+                    });
+                }
+                KeyCode::Char('s' | 'S') => {
+                    if state.page == GuidedPage::HomeReplayInput {
+                        return Some(UiAction::LaunchDashboard(DashboardRequest::Replay(
+                            state.root.clone(),
+                        )));
+                    }
+                    state.editing = Some(GuidedEdit::AnalyzeOutput {
+                        input: state.root.clone(),
+                        value: state.root.join("analysis").display().to_string(),
+                    });
+                }
+                KeyCode::Esc => state.page = GuidedPage::Home,
+                _ => {}
+            },
+            GuidedPage::HomeLiveSetup => match key.code {
+                KeyCode::Enter | KeyCode::Char('r' | 'R') => {
+                    return Some(UiAction::LaunchDashboard(DashboardRequest::Live));
+                }
+                KeyCode::Esc => state.page = GuidedPage::Home,
+                _ => {}
+            },
+            GuidedPage::HomeDemoSetup => match key.code {
+                KeyCode::Enter | KeyCode::Char('r' | 'R') => {
+                    return Some(UiAction::LaunchDashboard(DashboardRequest::Demo));
+                }
+                KeyCode::Esc => state.page = GuidedPage::Home,
+                _ => {}
+            },
+            GuidedPage::AnalysisResult => match key.code {
+                KeyCode::Enter | KeyCode::Esc => {
+                    state.page = GuidedPage::Home;
+                    state.message.clear();
+                }
+                _ => {}
+            },
         }
         None
     }
 
-    fn guided_dashboard(&self) -> bool {
-        self.guided
-            .as_ref()
-            .is_some_and(|guided| matches!(guided.page, GuidedPage::Plugins | GuidedPage::Settings))
+    fn open_service_menu(&mut self, context: ReturnContext) {
+        self.service = Some(ServiceState {
+            page: ServicePage::Menu,
+            return_context: context,
+            selection: 0,
+            settings_snapshot: self.settings.clone(),
+            confirm_unsaved: false,
+        });
     }
 
-    fn leave_guided_dashboard(&mut self) {
-        if let Some(guided) = &mut self.guided {
-            guided.page = GuidedPage::Home;
+    fn open_dashboard_service_menu(&mut self, status: &RuntimeStatus) {
+        if status.recording_active || self.experiment.is_some() {
+            self.message = "Общее меню недоступно во время активной записи или эксперимента. Сначала выполните безопасную остановку.".into();
+            return;
         }
+        self.open_service_menu(ReturnContext::Dashboard {
+            mode: self.dashboard_mode,
+        });
+    }
+
+    fn service_key(
+        &mut self,
+        key: KeyEvent,
+        status: &RuntimeStatus,
+        tx: &SyncSender<Command>,
+        config: &Config,
+    ) -> Option<UiAction> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let Some(service) = &mut self.service else {
+            return None;
+        };
+        if service.confirm_unsaved {
+            match key.code {
+                KeyCode::Char('s' | 'S') => match self.settings.save(&self.settings_path) {
+                    Ok(()) => {
+                        self.dirty = false;
+                        service.settings_snapshot = self.settings.clone();
+                        service.confirm_unsaved = false;
+                        service.page = ServicePage::Menu;
+                        self.message =
+                            format!("Настройки сохранены: {}", self.settings_path.display());
+                    }
+                    Err(error) => {
+                        service.confirm_unsaved = false;
+                        self.message = error;
+                    }
+                },
+                KeyCode::Char('d' | 'D') => {
+                    self.settings = service.settings_snapshot.clone();
+                    if !self.directory_locked {
+                        self.directory = self
+                            .settings
+                            .storage
+                            .directory
+                            .clone()
+                            .unwrap_or_else(|| self.experiment_directory.clone());
+                    }
+                    self.session.name = self
+                        .settings
+                        .storage
+                        .session_name
+                        .clone()
+                        .unwrap_or_else(|| self.experiment_session_name.clone());
+                    self.dirty = false;
+                    service.confirm_unsaved = false;
+                    service.page = ServicePage::Menu;
+                    self.message = "Несохранённые изменения отменены".into();
+                }
+                KeyCode::Esc | KeyCode::Char('o' | 'O') => {
+                    service.confirm_unsaved = false;
+                }
+                _ => {}
+            }
+            return None;
+        }
+        match service.page {
+            ServicePage::Menu => match key.code {
+                KeyCode::Up => service.selection = service.selection.saturating_sub(1),
+                KeyCode::Down => service.selection = (service.selection + 1).min(4),
+                KeyCode::Enter => match service.selection {
+                    0 => {
+                        service.settings_snapshot = self.settings.clone();
+                        service.page = ServicePage::Settings;
+                    }
+                    1 => service.page = ServicePage::Plugins,
+                    2 => service.page = ServicePage::Help,
+                    3 => service.page = ServicePage::About,
+                    4 => return Some(UiAction::Exit),
+                    _ => {}
+                },
+                KeyCode::Esc | KeyCode::Char('m' | 'M') => self.service = None,
+                KeyCode::Char('?') => service.page = ServicePage::Help,
+                _ => {}
+            },
+            ServicePage::Settings => {
+                let field = FIELDS[self.selection];
+                let previous = self.settings.clone();
+                match key.code {
+                    KeyCode::Up => self.selection = field.navigate(-1),
+                    KeyCode::Down => self.selection = field.navigate(1),
+                    KeyCode::Char('[') | KeyCode::PageUp => {
+                        self.selection = field.next_category(-1)
+                    }
+                    KeyCode::Char(']') | KeyCode::PageDown => {
+                        self.selection = field.next_category(1)
+                    }
+                    KeyCode::Left => field.adjust(&mut self.settings, -1),
+                    KeyCode::Right | KeyCode::Char(' ') => field.adjust(&mut self.settings, 1),
+                    KeyCode::Enter => {
+                        if field == Field::Reset {
+                            self.overlay = Some(Overlay::Reset);
+                        } else if field.group() == 5 {
+                            self.overlay = Some(Overlay::Details(field));
+                        } else if field.text() {
+                            self.overlay = Some(Overlay::Edit(
+                                EditTarget::Setting(field),
+                                field.value(&self.settings, config),
+                            ));
+                        } else {
+                            field.adjust(&mut self.settings, 1);
+                        }
+                    }
+                    KeyCode::Char('s' | 'S') => match self.settings.save(&self.settings_path) {
+                        Ok(()) => {
+                            self.dirty = false;
+                            service.settings_snapshot = self.settings.clone();
+                            self.message =
+                                format!("Настройки сохранены: {}", self.settings_path.display());
+                        }
+                        Err(error) => self.message = error,
+                    },
+                    KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.overlay = Some(Overlay::Reset)
+                    }
+                    KeyCode::Char('r' | 'R') => self.settings.reset_group(field.group()),
+                    KeyCode::Esc => {
+                        if self.settings != service.settings_snapshot {
+                            service.confirm_unsaved = true;
+                        } else {
+                            service.page = ServicePage::Menu;
+                        }
+                    }
+                    KeyCode::Char('?') => service.page = ServicePage::Help,
+                    _ => {}
+                }
+                if previous != self.settings {
+                    self.apply_settings(&previous);
+                }
+            }
+            ServicePage::Plugins => match key.code {
+                KeyCode::Up => self.plugin_selection = self.plugin_selection.saturating_sub(1),
+                KeyCode::Down => {
+                    self.plugin_selection =
+                        (self.plugin_selection + 1).min(self.plugins.len().saturating_sub(1));
+                }
+                KeyCode::Char('r' | 'R') => self.refresh_plugins(),
+                KeyCode::Char('a' | 'A') => {
+                    self.overlay = Some(Overlay::Edit(EditTarget::PluginPath, String::new()));
+                }
+                KeyCode::Enter if !self.plugins.is_empty() => {
+                    self.overlay = Some(Overlay::PluginDetails);
+                }
+                KeyCode::Char(' ') => self.toggle_plugin(),
+                KeyCode::Char('x' | 'X') => self.remove_plugin(),
+                KeyCode::Esc => service.page = ServicePage::Menu,
+                KeyCode::Char('?') => service.page = ServicePage::Help,
+                _ => {}
+            },
+            ServicePage::Help | ServicePage::About => match key.code {
+                KeyCode::Esc | KeyCode::Enter => service.page = ServicePage::Menu,
+                _ => {}
+            },
+        }
+        let _ = status;
+        let _ = tx;
+        None
     }
     fn selected(&self, i: usize) -> bool {
         self.settings.waveform.channels == 0 || self.settings.waveform.channels == i + 1
@@ -1053,9 +1883,23 @@ impl View {
             }
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => return self.request_quit(status),
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
-            KeyCode::Tab => self.page = (self.page + 1) % 8,
-            KeyCode::BackTab => self.page = (self.page + 7) % 8,
-            KeyCode::Char(c @ '1'..='8') => self.page = c as usize - '1' as usize,
+            KeyCode::Tab => {
+                self.page = match (self.page, self.experiment.is_some()) {
+                    (0..=3, _) => self.page + 1,
+                    (4, true) => 7,
+                    _ => 0,
+                }
+            }
+            KeyCode::BackTab => {
+                self.page = match (self.page, self.experiment.is_some()) {
+                    (1..=4, _) => self.page - 1,
+                    (7, _) => 4,
+                    (_, true) => 7,
+                    _ => 4,
+                }
+            }
+            KeyCode::Char(c @ '1'..='5') => self.page = c as usize - '1' as usize,
+            KeyCode::Char('8') if self.experiment.is_some() => self.page = 7,
             KeyCode::Char('r' | 'R') if self.experiment.is_none() => self.recording(tx, status),
             KeyCode::Char('m' | 'M') => {
                 if status.recording_active {
@@ -1178,6 +2022,19 @@ pub fn run(
         .is_some_and(|ui| ui.managed_session);
     let mut redraw = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if let Some(events) = view.guided.as_ref().map(|guided| {
+            let mut events = Vec::new();
+            if let Ok(receiver) = guided.options.bridge.events.lock() {
+                while let Ok(event) = receiver.try_recv() {
+                    events.push(event);
+                }
+            }
+            events
+        }) {
+            for event in events {
+                view.apply_app_event(event);
+            }
+        }
         if view.guided.is_none()
             && view.experiment.as_ref().is_some_and(|ui| {
                 ui.managed_session
@@ -1225,23 +2082,65 @@ pub fn run(
         }
         if event::poll(Duration::from_millis(10)).map_err(|e| e.to_string())? {
             if let TerminalEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
-                let action = if view.guided_dashboard() && matches!(key.code, KeyCode::Esc) {
-                    view.leave_guided_dashboard();
-                    None
-                } else if view.guided_dashboard() {
-                    if view.key(key, &snapshot, &commands, config) {
-                        Some(UiAction::Exit)
+                let action = if view.service.is_some() {
+                    if view.overlay.is_some() {
+                        if view.key(key, &snapshot, &commands, config) {
+                            Some(UiAction::Exit)
+                        } else {
+                            None
+                        }
                     } else {
-                        None
+                        view.service_key(key, &snapshot, &commands, config)
                     }
                 } else if view.guided.is_some() {
                     view.guided_key(key)
+                } else if matches!(key.code, KeyCode::Char('m' | 'M'))
+                    && key.kind == KeyEventKind::Press
+                {
+                    view.open_dashboard_service_menu(&snapshot);
+                    None
+                } else if matches!(key.code, KeyCode::Char('?')) && key.kind == KeyEventKind::Press
+                {
+                    view.service = Some(ServiceState {
+                        page: ServicePage::Help,
+                        return_context: ReturnContext::Dashboard {
+                            mode: view.dashboard_mode,
+                        },
+                        selection: 0,
+                        settings_snapshot: view.settings.clone(),
+                        confirm_unsaved: false,
+                    });
+                    None
+                } else if matches!(key.code, KeyCode::Esc)
+                    && key.kind == KeyEventKind::Press
+                    && view.return_to_home
+                    && !snapshot.recording_active
+                    && view.experiment.is_none()
+                {
+                    Some(UiAction::ReturnHome)
                 } else if view.key(key, &snapshot, &commands, config) {
                     Some(UiAction::Exit)
                 } else {
                     None
                 };
                 if let Some(action) = action {
+                    if view.guided.is_some()
+                        && !matches!(action, UiAction::Exit | UiAction::LaunchDashboard(_))
+                    {
+                        let sender = view
+                            .guided
+                            .as_ref()
+                            .map(|guided| guided.options.bridge.actions.clone());
+                        if let Some(sender) = sender {
+                            if let Err(error) = sender.try_send(action) {
+                                if let Some(guided) = &mut view.guided {
+                                    guided.pending = false;
+                                    guided.message = format!("Действие не принято: {error}");
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if !managed_session {
                         stop.store(true, Ordering::Relaxed);
                     }
@@ -1264,6 +2163,15 @@ mod tests {
     use super::*;
 
     static PANIC_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn guided_bridge() -> GuidedBridge {
+        let (actions, _action_rx) = std::sync::mpsc::sync_channel(8);
+        let (_event_tx, events) = std::sync::mpsc::sync_channel(8);
+        GuidedBridge {
+            actions,
+            events: Arc::new(Mutex::new(events)),
+        }
+    }
 
     struct DeniedFolderAccess;
 
@@ -1323,6 +2231,8 @@ mod tests {
                     sample_rate_hz: 250.0,
                 },
                 folder_access: Arc::new(DeniedFolderAccess),
+                bridge: guided_bridge(),
+                dashboard_resume: None,
             },
             entries: vec![],
             warnings: vec![],
@@ -1336,6 +2246,24 @@ mod tests {
             folder_entries: vec![existing_entry.clone()],
             message: String::new(),
             editing: None,
+            active_run_id: None,
+            pending: false,
+            preflight: None,
+            experiment: None,
+            recording_active: false,
+            runtime_rate_hz: 0.0,
+            runtime_lost: 0,
+            runtime_errors: 0,
+            runtime_ranges: Vec::new(),
+            completed_item: None,
+            next_name: None,
+            summary_directory: None,
+            summary_items: Vec::new(),
+            summary_selection: 0,
+            diagnostics_return: GuidedPage::Experiment,
+            replay_active: false,
+            finish_confirmation: false,
+            analysis_result: None,
         };
 
         state.open_folder(PathBuf::from("/denied"));
@@ -1376,7 +2304,10 @@ mod tests {
                     folder_access: Arc::new(RecordingFolderAccess {
                         created: Arc::clone(&created),
                     }),
+                    bridge: guided_bridge(),
+                    dashboard_resume: None,
                 }),
+                return_to_home: false,
             },
         );
         let state = view.guided.as_mut().expect("guided state");
@@ -1395,6 +2326,405 @@ mod tests {
             .expect("guided state")
             .message
             .contains("participant-01"));
+    }
+
+    fn guided_view() -> View {
+        View::new(
+            &Config::default(),
+            UiOptions {
+                settings: Settings::default(),
+                settings_path: PathBuf::from("unused-settings.json"),
+                interrupt: Arc::new(AtomicBool::new(false)),
+                data_directory_locked: false,
+                experiment_directory: "recordings".into(),
+                experiment_session_name: "session".into(),
+                plugin_registry_path: PathBuf::from("unused-plugins.json"),
+                experiment: None,
+                presentation: TerminalPresentation::Inline,
+                guided: Some(GuidedOptions {
+                    protocols_directory: PathBuf::from("unused-protocols"),
+                    output_root: PathBuf::from("recordings"),
+                    demo: true,
+                    configuration: ActiveConfigurationOwned {
+                        file: "config.json".into(),
+                        source: "synthetic".into(),
+                        ports: Vec::new(),
+                        channels: vec!["A0".into()],
+                        sample_rate_hz: 250.0,
+                    },
+                    folder_access: Arc::new(RecordingFolderAccess {
+                        created: Arc::new(Mutex::new(Vec::new())),
+                    }),
+                    bridge: guided_bridge(),
+                    dashboard_resume: None,
+                }),
+                return_to_home: false,
+            },
+        )
+    }
+
+    fn experiment_snapshot(status: experiment::Status) -> experiment::Snapshot {
+        experiment::Snapshot {
+            protocol_id: "test".into(),
+            display_name: "Тест".into(),
+            status,
+            trial_number: Some(3),
+            total_trials: 10,
+            condition: Some("test-condition".into()),
+            label: Some("Представляйте движение".into()),
+            phase_remaining_ns: 8_000_000_000,
+        }
+    }
+
+    #[test]
+    fn stale_runtime_generation_cannot_replace_recording_state() {
+        let mut view = guided_view();
+        view.apply_app_event(AppEvent::PreflightStarted { run_id: 1 });
+        view.apply_app_event(AppEvent::ExperimentStarted {
+            run_id: 2,
+            snapshot: experiment_snapshot(experiment::Status::Task),
+        });
+        view.apply_app_event(AppEvent::PreflightSnapshot(PreflightSnapshot {
+            run_id: 1,
+            readiness: PreflightReadiness::Critical,
+            source: "stale".into(),
+            ports: Vec::new(),
+            channels: Vec::new(),
+            nominal_rate_hz: 1.0,
+            actual_rate_hz: 0.0,
+            received_samples: 0,
+            lost_samples: 0,
+            errors: 1,
+            ranges: Vec::new(),
+            warnings: vec!["late preflight".into()],
+            fatal_error: Some("late".into()),
+        }));
+
+        let state = view.guided.as_ref().expect("guided");
+        assert_eq!(state.active_run_id, Some(2));
+        assert_eq!(state.page, GuidedPage::Experiment);
+        assert!(state.preflight.is_none());
+    }
+
+    #[test]
+    fn recording_setup_failure_after_preflight_returns_to_saving() {
+        let mut view = guided_view();
+        view.apply_app_event(AppEvent::PreflightStarted { run_id: 7 });
+        view.apply_app_event(AppEvent::PreflightStopped { run_id: 7 });
+        view.apply_app_event(AppEvent::OperationFailed {
+            run_id: 8,
+            message: "не удалось открыть запись".into(),
+        });
+
+        let state = view.guided.as_ref().expect("guided state");
+        assert_eq!(state.page, GuidedPage::Saving);
+        assert_eq!(state.active_run_id, Some(8));
+        assert!(state.message.contains("не удалось открыть запись"));
+    }
+
+    #[test]
+    fn guided_key_ignores_release_without_changing_state_or_modal_text() {
+        let mut view = guided_view();
+        {
+            let state = view.guided.as_mut().expect("guided state");
+            state.page = GuidedPage::Saving;
+            state.name = "session".into();
+            state.editing = Some(GuidedEdit::Name("session".into()));
+        }
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(view.guided_key(release).is_none());
+        let state = view.guided.as_ref().expect("guided state");
+        assert_eq!(state.page, GuidedPage::Saving);
+        assert!(matches!(
+            state.editing,
+            Some(GuidedEdit::Name(ref value)) if value == "session"
+        ));
+    }
+
+    #[test]
+    fn service_return_stack_is_explicit_for_home_and_dashboard() {
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let status = RuntimeStatus::default();
+        let config = Config::default();
+
+        let mut home = guided_view();
+        home.guided_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(
+            home.service.as_ref().expect("home menu").return_context,
+            ReturnContext::Home
+        );
+        home.service_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert_eq!(
+            home.service.as_ref().expect("settings").page,
+            ServicePage::Settings
+        );
+        home.service_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert_eq!(home.service.as_ref().expect("menu").page, ServicePage::Menu);
+        home.service_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert!(home.service.is_none());
+        assert_eq!(home.guided.as_ref().expect("home").page, GuidedPage::Home);
+
+        let mut dashboard = view();
+        dashboard.open_service_menu(ReturnContext::Dashboard {
+            mode: DashboardMode::Demo,
+        });
+        dashboard.service_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        dashboard.service_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert_eq!(
+            dashboard
+                .service
+                .as_ref()
+                .expect("dashboard menu")
+                .return_context,
+            ReturnContext::Dashboard {
+                mode: DashboardMode::Demo
+            }
+        );
+        dashboard.service_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert!(dashboard.service.is_none());
+    }
+
+    #[test]
+    fn settings_discard_restores_snapshot_and_save_error_stays_visible() {
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let status = RuntimeStatus::default();
+        let config = Config::default();
+        let mut view = guided_view();
+        view.open_service_menu(ReturnContext::Home);
+        view.service_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        let original = view.settings.clone();
+        view.settings.appearance.theme = settings::Theme::Light;
+        view.dirty = true;
+        view.service_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert!(view.service.as_ref().expect("confirm").confirm_unsaved);
+        view.service_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert_eq!(view.settings, original);
+        assert_eq!(view.service.as_ref().expect("menu").page, ServicePage::Menu);
+
+        view.service.as_mut().expect("menu").page = ServicePage::Settings;
+        view.settings.appearance.theme = settings::Theme::Light;
+        view.settings_path = PathBuf::from("/definitely-missing-parent/lemon/settings.json");
+        view.service_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &status,
+            &tx,
+            &config,
+        );
+        assert_eq!(
+            view.service.as_ref().expect("settings").page,
+            ServicePage::Settings
+        );
+        assert!(!view.message.is_empty());
+        assert_eq!(view.settings.appearance.theme, settings::Theme::Light);
+    }
+
+    #[test]
+    fn general_menu_is_blocked_during_guided_experiment_and_release_is_ignored() {
+        let mut view = guided_view();
+        view.guided.as_mut().expect("guided").page = GuidedPage::Experiment;
+        view.guided_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(view.service.is_none());
+        assert!(view
+            .guided
+            .as_ref()
+            .expect("guided")
+            .message
+            .contains("недоступно"));
+
+        view.guided.as_mut().expect("guided").page = GuidedPage::Home;
+        view.guided_key(KeyEvent::new_with_kind(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert!(view.service.is_none());
+    }
+
+    #[test]
+    fn general_menu_is_blocked_during_dashboard_recording() {
+        let mut view = view();
+        let status = RuntimeStatus {
+            recording_active: true,
+            ..RuntimeStatus::default()
+        };
+
+        view.open_dashboard_service_menu(&status);
+
+        assert!(view.service.is_none());
+        assert!(view.message.contains("недоступно"));
+    }
+
+    fn test_protocol_entry() -> experiment::Entry {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../experiments/right-hand.json");
+        let (protocol, hash) = experiment::Protocol::load(&path).expect("test protocol");
+        let plan = protocol.resolve().expect("resolved plan");
+        let seconds = protocol.preparation_seconds
+            + plan
+                .iter()
+                .map(|trial| {
+                    trial.baseline_seconds
+                        + trial.cue_seconds
+                        + trial.task_seconds
+                        + trial.rest_seconds
+                })
+                .sum::<f64>();
+        experiment::Entry::new(path, protocol, hash, plan.len(), seconds)
+    }
+
+    #[test]
+    fn program_keyboard_contract_uses_enter_and_compact_fallbacks() {
+        let mut view = guided_view();
+        {
+            let state = view.guided.as_mut().expect("guided state");
+            state.page = GuidedPage::Program;
+            state.entries = vec![test_protocol_entry()];
+        }
+        view.guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        view.guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(view.guided.as_ref().expect("guided state").queue.len(), 2);
+
+        view.guided_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(
+            view.guided.as_ref().expect("guided state").focus,
+            GuidedFocus::Session
+        );
+        view.guided_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(
+            view.guided.as_ref().expect("guided state").focus,
+            GuidedFocus::Library
+        );
+        view.guided_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        view.guided_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        view.guided_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(
+            view.guided
+                .as_ref()
+                .expect("guided state")
+                .session_selection,
+            0
+        );
+        view.guided_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(view.guided.as_ref().expect("guided state").queue.len(), 1);
+        view.guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            view.guided.as_ref().expect("guided state").page,
+            GuidedPage::Saving
+        );
+    }
+
+    #[test]
+    fn diagnostics_roundtrip_preserves_active_experiment_snapshot() {
+        let mut view = guided_view();
+        let snapshot = experiment_snapshot(experiment::Status::Task);
+        view.apply_app_event(AppEvent::ExperimentStarted {
+            run_id: 4,
+            snapshot: snapshot.clone(),
+        });
+
+        view.guided_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(
+            view.guided.as_ref().expect("guided state").page,
+            GuidedPage::Diagnostics
+        );
+        view.guided_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        let state = view.guided.as_ref().expect("guided state");
+        assert_eq!(state.page, GuidedPage::Experiment);
+        assert_eq!(state.active_run_id, Some(4));
+        assert_eq!(
+            state
+                .experiment
+                .as_ref()
+                .expect("experiment snapshot")
+                .phase_remaining_ns,
+            snapshot.phase_remaining_ns
+        );
+    }
+
+    #[test]
+    fn preflight_warning_starts_explicitly_but_critical_does_not() {
+        let mut view = guided_view();
+        let state = view.guided.as_mut().expect("guided state");
+        state.page = GuidedPage::Preflight;
+        state.preflight = Some(PreflightSnapshot {
+            run_id: 1,
+            readiness: PreflightReadiness::Critical,
+            source: "serial".into(),
+            ports: vec!["test".into()],
+            channels: vec!["A0".into()],
+            nominal_rate_hz: 250.0,
+            actual_rate_hz: 0.0,
+            received_samples: 0,
+            lost_samples: 0,
+            errors: 1,
+            ranges: Vec::new(),
+            warnings: Vec::new(),
+            fatal_error: Some("port".into()),
+        });
+        assert!(view
+            .guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none());
+        view.guided
+            .as_mut()
+            .expect("guided state")
+            .preflight
+            .as_mut()
+            .expect("preflight snapshot")
+            .readiness = PreflightReadiness::Warning;
+        assert!(matches!(
+            view.guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiAction::StartRecording)
+        ));
     }
 
     #[test]
@@ -1466,6 +2796,7 @@ mod tests {
                 experiment: None,
                 presentation: TerminalPresentation::Alternate,
                 guided: None,
+                return_to_home: false,
             },
         )
     }
@@ -1736,6 +3067,7 @@ mod tests {
                 experiment: None,
                 presentation: TerminalPresentation::Alternate,
                 guided: None,
+                return_to_home: false,
             },
         );
         assert_eq!(v.plugins.len(), 1);
