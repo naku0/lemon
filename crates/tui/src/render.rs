@@ -415,7 +415,10 @@ fn service_screen(
                     guided.options.configuration.file
                 )
             }).unwrap_or_else(|| {
-                " · Источник: активный Runtime · Базовое значение недоступно для текущего dashboard".into()
+                format!(
+                    " · Источник: {} · Базовое значение: {:.1} Hz",
+                    v.sample_rate_source, v.sample_rate_base_hz
+                )
             });
             format!(
                 "[↑/↓] Параметр  [←/→] Изменить  [S] Сохранить  [Esc] Назад\nНоминальная частота: {:.1} Hz{}{}",
@@ -1997,6 +2000,8 @@ mod tests {
                     },
                     dashboard_resume: None,
                 }),
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         )
@@ -2117,9 +2122,22 @@ mod tests {
                 .resize(Rect::new(0, 0, width, height))
                 .expect("resize");
             terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new("~".repeat(usize::from(width) * usize::from(height))),
+                        frame.area(),
+                    );
+                })
+                .expect("stale content render");
+            terminal
                 .draw(|frame| draw(frame, &config, &[], &view, &RuntimeStatus::default(), 0))
                 .expect("guided render");
             let buffer = terminal.backend().buffer();
+            assert!(!buffer.content.iter().any(|cell| cell.symbol() == "~"));
+            assert_eq!(
+                buffer[(0, 0)].bg,
+                view.settings.appearance.palette().background
+            );
             assert_eq!(
                 buffer[(width - 1, 0)].bg,
                 view.settings.appearance.palette().background
@@ -2249,6 +2267,9 @@ mod tests {
     fn settings_show_effective_value_source_and_base_value() {
         let config = Config::default();
         let mut view = guided_runtime_view();
+        view.guided = None;
+        view.sample_rate_source = "переопределение CLI (--sample-rate)".into();
+        view.sample_rate_base_hz = 200.0;
         view.open_service_menu(super::super::ReturnContext::Home);
         view.service.as_mut().expect("service menu").page = super::super::ServicePage::Settings;
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
@@ -2265,6 +2286,8 @@ mod tests {
         assert!(text.contains("Номинальная частота:"));
         assert!(text.contains("Источник:"));
         assert!(text.contains("Базовое значение:"));
+        assert!(text.contains("переопределение CLI"));
+        assert!(text.contains("200.0 Hz"));
     }
     #[test]
     fn dark_waveform_brightness_stays_in_256_color_space() {
@@ -2309,6 +2332,8 @@ mod tests {
                 }),
                 presentation: crate::TerminalPresentation::Alternate,
                 guided: None,
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         );
@@ -2355,6 +2380,8 @@ mod tests {
                 experiment: None,
                 presentation: crate::TerminalPresentation::Alternate,
                 guided: None,
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         );
@@ -2407,6 +2434,8 @@ mod tests {
                 experiment: None,
                 presentation: crate::TerminalPresentation::Alternate,
                 guided: None,
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         );
@@ -2447,6 +2476,8 @@ mod tests {
                 experiment: None,
                 presentation: crate::TerminalPresentation::Alternate,
                 guided: None,
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         );

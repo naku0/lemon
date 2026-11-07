@@ -622,6 +622,8 @@ fn run() -> Result<()> {
                     presentation: cli::terminal_presentation(&cli)
                         .unwrap_or(TerminalPresentation::Alternate),
                     guided: None,
+                    sample_rate_source: resolved.sample_rate_source,
+                    sample_rate_base_hz: resolved.sample_rate_base_hz,
                     return_to_home: false,
                 },
             ) {

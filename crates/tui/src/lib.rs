@@ -40,6 +40,9 @@ pub struct UiOptions {
     pub experiment: Option<ExperimentUi>,
     pub presentation: TerminalPresentation,
     pub guided: Option<GuidedOptions>,
+    /// Provenance for the active runtime when no guided Home configuration exists.
+    pub sample_rate_source: String,
+    pub sample_rate_base_hz: f64,
     /// Dashboard opened by the interactive Home returns to Home on `Esc`.
     /// Direct CLI dashboards keep their existing exit behaviour.
     pub return_to_home: bool,
@@ -379,6 +382,8 @@ struct View {
     service: Option<ServiceState>,
     return_to_home: bool,
     dashboard_mode: DashboardMode,
+    sample_rate_source: String,
+    sample_rate_base_hz: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,6 +654,8 @@ impl View {
 
     fn new(config: &Config, options: UiOptions) -> Self {
         let return_to_home = options.return_to_home;
+        let sample_rate_source = options.sample_rate_source.clone();
+        let sample_rate_base_hz = options.sample_rate_base_hz;
         let dashboard_mode = match config.source.mode.as_str() {
             "serial" | "serial-test" => DashboardMode::Live,
             "replay" => DashboardMode::Replay,
@@ -717,6 +724,8 @@ impl View {
             service: None,
             return_to_home,
             dashboard_mode,
+            sample_rate_source,
+            sample_rate_base_hz,
             guided: options.guided.map(|guided| {
                 let (page, root, message, editing) = match guided.dashboard_resume.as_ref() {
                     Some(DashboardResume {
@@ -2321,6 +2330,8 @@ mod tests {
                     bridge: guided_bridge(),
                     dashboard_resume: None,
                 }),
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         );
@@ -2374,6 +2385,8 @@ mod tests {
                     bridge: guided_bridge(),
                     dashboard_resume: None,
                 }),
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         )
@@ -2834,6 +2847,8 @@ mod tests {
                 experiment: None,
                 presentation: TerminalPresentation::Alternate,
                 guided: None,
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         )
@@ -3105,6 +3120,8 @@ mod tests {
                 experiment: None,
                 presentation: TerminalPresentation::Alternate,
                 guided: None,
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
                 return_to_home: false,
             },
         );

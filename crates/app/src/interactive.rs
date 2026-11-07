@@ -180,6 +180,8 @@ pub fn run(
                     },
                     dashboard_resume: dashboard_resume.take(),
                 }),
+                sample_rate_source: sample_rate_source.clone(),
+                sample_rate_base_hz,
                 return_to_home: false,
             },
         );
@@ -197,6 +199,8 @@ pub fn run(
                     &mut settings,
                     settings_path.clone(),
                     registry.clone(),
+                    sample_rate_source.clone(),
+                    sample_rate_base_hz,
                 ) {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
@@ -217,8 +221,12 @@ fn run_dashboard(
     settings: &mut Settings,
     settings_path: PathBuf,
     registry: PathBuf,
+    sample_rate_source: String,
+    sample_rate_base_hz: f64,
 ) -> Result<bool> {
     let mut prepared = None;
+    let mut dashboard_sample_rate_source = sample_rate_source;
+    let mut dashboard_sample_rate_base_hz = sample_rate_base_hz;
     let mut config = match &request {
         DashboardRequest::Replay(input) => {
             let normalized =
@@ -228,6 +236,8 @@ fn run_dashboard(
             replay.source.mode = "replay".into();
             replay.source.replay_path = normalized.path.to_string_lossy().into_owned();
             replay.source.replay_speed = base.source.replay_speed;
+            dashboard_sample_rate_source = "метаданные воспроизводимой записи".into();
+            dashboard_sample_rate_base_hz = replay.source.sample_rate_hz;
             prepared = Some(normalized);
             replay
         }
@@ -282,6 +292,8 @@ fn run_dashboard(
             experiment: None,
             presentation: TerminalPresentation::Alternate,
             guided: None,
+            sample_rate_source: dashboard_sample_rate_source,
+            sample_rate_base_hz: dashboard_sample_rate_base_hz,
             return_to_home: true,
         },
     );
@@ -1146,6 +1158,8 @@ mod tests {
             &mut settings,
             PathBuf::from("unused-settings.json"),
             PathBuf::from("unused-plugins.json"),
+            "значение по умолчанию".into(),
+            config.source.sample_rate_hz,
         )
         .expect_err("synthetic config cannot open live dashboard");
 

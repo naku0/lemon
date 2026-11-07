@@ -750,8 +750,8 @@ pub fn resolve(
     } else {
         Config::default()
     };
-    let sample_rate_base_hz = experiment.source.sample_rate_hz;
-    let sample_rate_source = config_path
+    let mut sample_rate_base_hz = experiment.source.sample_rate_hz;
+    let mut sample_rate_source = config_path
         .as_ref()
         .map(|path| format!("config JSON: {}", path.display()))
         .unwrap_or_else(|| "значение по умолчанию".into());
@@ -779,6 +779,7 @@ pub fn resolve(
             }
             if let Some(rate) = sample_rate {
                 experiment.source.sample_rate_hz = *rate;
+                sample_rate_source = "переопределение CLI (--sample-rate)".into();
             }
             if let Some(delay) = startup_delay_ms {
                 experiment.source.serial_startup_delay_ms = *delay;
@@ -828,6 +829,8 @@ pub fn resolve(
             experiment.source.replay_path = directory.to_string_lossy().into_owned();
             experiment.source.channels = metadata.config.source.channels;
             experiment.source.sample_rate_hz = metadata.config.source.sample_rate_hz;
+            sample_rate_base_hz = metadata.config.source.sample_rate_hz;
+            sample_rate_source = "метаданные воспроизводимой записи".into();
             experiment.source.units = metadata.units;
             if config_path.is_none() {
                 experiment.processing = metadata.config.processing;
@@ -855,6 +858,8 @@ pub fn resolve(
                 experiment.source.replay_path = directory.to_string_lossy().into_owned();
                 experiment.source.channels = metadata.config.source.channels;
                 experiment.source.sample_rate_hz = metadata.config.source.sample_rate_hz;
+                sample_rate_base_hz = metadata.config.source.sample_rate_hz;
+                sample_rate_source = "метаданные воспроизводимой записи".into();
                 experiment.source.units = metadata.units;
             } else {
                 experiment.source.mode = "serial".into();
@@ -1004,6 +1009,41 @@ mod plugin_cli_tests {
         assert_eq!(
             presentation(&["lemon", "run", "analyze", "recording"]),
             None
+        );
+    }
+
+    #[test]
+    fn cli_sample_rate_override_keeps_config_value_as_provenance_base() {
+        let path = std::env::temp_dir().join(format!(
+            "lemon-cli-provenance-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, r#"{"source":{"sample_rate_hz":200.0}}"#).expect("config fixture");
+        let mut cli = Cli::try_parse_from([
+            "lemon",
+            "run",
+            "live",
+            "--config",
+            path.to_str().expect("UTF-8 path"),
+            "--port",
+            "serial-test",
+            "--sample-rate",
+            "250",
+        ])
+        .expect("CLI");
+        cli.normalize_run();
+        let resolved = resolve(&cli, &Environment::default(), None, None).expect("resolve");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(resolved.experiment.source.sample_rate_hz, 250.0);
+        assert_eq!(resolved.sample_rate_base_hz, 200.0);
+        assert_eq!(
+            resolved.sample_rate_source,
+            "переопределение CLI (--sample-rate)"
         );
     }
     #[test]
