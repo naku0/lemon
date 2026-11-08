@@ -338,6 +338,7 @@ enum EditTarget {
     Session(usize),
     Marker,
     PluginPath,
+    PluginFilter,
 }
 #[derive(Clone)]
 enum Overlay {
@@ -377,6 +378,7 @@ struct View {
     plugins: Vec<plugins::PluginInfo>,
     plugin_registry_path: PathBuf,
     plugin_selection: usize,
+    plugin_filter: String,
     experiment: Option<ExperimentUi>,
     guided: Option<GuidedState>,
     service: Option<ServiceState>,
@@ -720,6 +722,7 @@ impl View {
             plugins,
             plugin_registry_path,
             plugin_selection: 0,
+            plugin_filter: String::new(),
             experiment: options.experiment,
             service: None,
             return_to_home,
@@ -1387,6 +1390,7 @@ impl View {
         if key.kind != KeyEventKind::Press {
             return None;
         }
+        let plugin_selected = self.selected_plugin().is_some();
         let Some(service) = &mut self.service else {
             return None;
         };
@@ -1509,16 +1513,19 @@ impl View {
                 }
             }
             ServicePage::Plugins => match key.code {
-                KeyCode::Up => self.plugin_selection = self.plugin_selection.saturating_sub(1),
-                KeyCode::Down => {
-                    self.plugin_selection =
-                        (self.plugin_selection + 1).min(self.plugins.len().saturating_sub(1));
-                }
+                KeyCode::Up => self.move_plugin_selection(-1),
+                KeyCode::Down => self.move_plugin_selection(1),
                 KeyCode::Char('r' | 'R') => self.refresh_plugins(),
+                KeyCode::Char('/') => {
+                    self.overlay = Some(Overlay::Edit(
+                        EditTarget::PluginFilter,
+                        self.plugin_filter.clone(),
+                    ));
+                }
                 KeyCode::Char('a' | 'A') => {
                     self.overlay = Some(Overlay::Edit(EditTarget::PluginPath, String::new()));
                 }
-                KeyCode::Enter if !self.plugins.is_empty() => {
+                KeyCode::Enter if plugin_selected => {
                     self.overlay = Some(Overlay::PluginDetails);
                 }
                 KeyCode::Char(' ') => self.toggle_plugin(),
@@ -1672,7 +1679,12 @@ impl View {
                 platform.add(text.trim()).map_err(|e| e.to_string())?;
                 self.plugins = platform.list();
                 self.plugin_selection = self.plugins.len().saturating_sub(1);
+                self.ensure_visible_plugin_selection();
                 self.message = "Плагин добавлен в реестр; код плагина не запускался".into();
+            }
+            EditTarget::PluginFilter => {
+                self.plugin_filter = text;
+                self.ensure_visible_plugin_selection();
             }
             EditTarget::Session(index) => {
                 if status.recording_active || self.record_requested {
@@ -1990,13 +2002,14 @@ impl View {
                         self.plugin_selection
                             .min(self.plugins.len().saturating_sub(1))
                     });
+                self.ensure_visible_plugin_selection();
                 self.message = "Состояния плагинов обновлены; код плагинов не запускался".into();
             }
             Err(e) => self.message = e.to_string(),
         }
     }
     fn toggle_plugin(&mut self) {
-        let Some(item) = self.plugins.get(self.plugin_selection) else {
+        let Some(item) = self.selected_plugin() else {
             return;
         };
         let id = item.id.clone();
@@ -2009,7 +2022,7 @@ impl View {
         }
     }
     fn remove_plugin(&mut self) {
-        let Some(item) = self.plugins.get(self.plugin_selection) else {
+        let Some(item) = self.selected_plugin() else {
             return;
         };
         let id = item.id.clone();
@@ -2021,6 +2034,55 @@ impl View {
             Err(e) => self.message = e.to_string(),
         }
     }
+
+    fn filtered_plugin_indices(&self) -> Vec<usize> {
+        let filter = self.plugin_filter.trim().to_lowercase();
+        self.plugins
+            .iter()
+            .enumerate()
+            .filter(|(_, plugin)| filter.is_empty() || plugin_name_matches(plugin, &filter))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn selected_plugin(&self) -> Option<&plugins::PluginInfo> {
+        self.filtered_plugin_indices()
+            .contains(&self.plugin_selection)
+            .then(|| self.plugins.get(self.plugin_selection))
+            .flatten()
+    }
+
+    fn ensure_visible_plugin_selection(&mut self) {
+        let visible = self.filtered_plugin_indices();
+        if !visible.contains(&self.plugin_selection) {
+            self.plugin_selection = visible.first().copied().unwrap_or(0);
+        }
+    }
+
+    fn move_plugin_selection(&mut self, direction: i8) {
+        let visible = self.filtered_plugin_indices();
+        let Some(position) = visible
+            .iter()
+            .position(|index| *index == self.plugin_selection)
+        else {
+            self.plugin_selection = visible.first().copied().unwrap_or(0);
+            return;
+        };
+        let next = if direction.is_negative() {
+            position.saturating_sub(1)
+        } else {
+            (position + 1).min(visible.len().saturating_sub(1))
+        };
+        self.plugin_selection = visible[next];
+    }
+}
+
+fn plugin_name_matches(plugin: &plugins::PluginInfo, filter: &str) -> bool {
+    plugin.id.to_lowercase().contains(filter)
+        || plugin
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.display_name.to_lowercase().contains(filter))
 }
 
 pub fn run(
@@ -3237,6 +3299,36 @@ mod tests {
             rx.try_recv().is_err(),
             "Plugins must not send Runtime commands"
         );
+
+        view.service_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &RuntimeStatus::default(),
+            &tx,
+            &Config::default(),
+        );
+        for character in "second".chars() {
+            view.key(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &RuntimeStatus::default(),
+                &tx,
+                &Config::default(),
+            );
+        }
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &RuntimeStatus::default(),
+            &tx,
+            &Config::default(),
+        );
+        assert_eq!(view.plugin_filter, "second");
+        assert_eq!(view.plugins[view.plugin_selection].id, "second");
+        view.save_edit(
+            EditTarget::PluginFilter,
+            String::new(),
+            &RuntimeStatus::default(),
+            &tx,
+        )
+        .expect("clear filter");
 
         view.remove_plugin();
         assert_eq!(view.plugins.len(), 1);

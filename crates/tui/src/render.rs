@@ -431,7 +431,7 @@ fn service_screen(
                 }
             )
         }
-        super::ServicePage::Plugins => "[↑/↓] Выбрать  [Enter] Подробности  [A] Добавить  [Space] Вкл/выкл  [X] Удалить  [Esc] Назад".into(),
+        super::ServicePage::Plugins => "[↑/↓] Выбрать  [/] Фильтр  [Enter] Подробности  [A] Добавить  [Space] Вкл/выкл  [X] Удалить  [Esc] Назад".into(),
         super::ServicePage::Help | super::ServicePage::About => {
             "[Enter/Esc] Вернуться в общее меню".into()
         }
@@ -1754,16 +1754,30 @@ fn plugin_list(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
         lines.push(
             Line::from("Нажмите [A], чтобы добавить плагин").style(Style::default().fg(p.muted)),
         );
+    } else if v.filtered_plugin_indices().is_empty() {
+        lines.push(Line::from("Нет плагинов, подходящих фильтру."));
+        lines.push(Line::from("[/] Изменить фильтр").style(Style::default().fg(p.muted)));
     }
-    for (index, plugin) in v.plugins.iter().enumerate() {
+    let indices = v.filtered_plugin_indices();
+    let selected_position = indices
+        .iter()
+        .position(|index| *index == v.plugin_selection)
+        .unwrap_or(0);
+    let rows = area.height.saturating_sub(2) as usize;
+    let capacity = ((rows.saturating_sub(2)) / 2).max(1);
+    let start = selected_position.saturating_sub(capacity.saturating_sub(1));
+    let end = (start + capacity).min(indices.len());
+    if start > 0 {
+        lines.push(Line::from(format!("↑ ещё {start}")).style(Style::default().fg(p.muted)));
+    }
+    for index in &indices[start..end] {
+        let plugin = &v.plugins[*index];
         let version = plugin
             .manifest
             .as_ref()
             .map_or("?", |manifest| manifest.version.as_str());
         let (status, ready) = plugin_status(plugin);
-        let reserved = version.chars().count() + status.chars().count() + 9;
-        let name = clip_end(plugin_name(plugin), inner_width.saturating_sub(reserved));
-        let marker = if index == v.plugin_selection {
+        let marker = if *index == v.plugin_selection {
             ">"
         } else {
             " "
@@ -1771,64 +1785,64 @@ fn plugin_list(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
         lines.push(Line::from(vec![
             Span::styled(format!("{marker} "), Style::default().fg(p.accent).bold()),
             Span::styled(
-                name,
+                clip_end(plugin_name(plugin), inner_width.saturating_sub(2)),
                 Style::default()
-                    .fg(if index == v.plugin_selection {
+                    .fg(if *index == v.plugin_selection {
                         p.accent
                     } else {
                         p.text
                     })
                     .bold(),
             ),
-            Span::raw(format!(" · v{version} · ")),
+        ]));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!("v{version} · "), Style::default().fg(p.muted)),
             Span::styled(
                 format!("{} {status}", if ready { "●" } else { "!" }),
                 Style::default().fg(plugin_status_color(plugin, p)).bold(),
             ),
         ]));
     }
+    if end < indices.len() {
+        lines.push(
+            Line::from(format!("↓ ещё {}", indices.len() - end))
+                .style(Style::default().fg(p.muted)),
+        );
+    }
+    let title = if indices.is_empty() {
+        "Плагины".into()
+    } else {
+        format!("Плагины · {} из {}", selected_position + 1, indices.len())
+    };
+    let title = if v.plugin_filter.is_empty() {
+        title
+    } else {
+        format!("{title} · /{}", clip_end(&v.plugin_filter, 20))
+    };
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(panel("Плагины · реестр", v)),
+            .block(panel(title, v)),
         area,
     );
 }
 
-fn plugin_inspector(f: &mut Frame, area: Rect, v: &View, p: &Palette, preview: bool) {
-    if v.plugins.is_empty() {
-        let text = if preview {
-            format!(
-                "{}\n\nНажмите [A], чтобы добавить плагин",
-                plugin_preview(v)
-            )
-        } else {
-            "Плагины не зарегистрированы\n\n[A] Добавить плагин".into()
-        };
+fn plugin_inspector(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
+    let Some(plugin) = v.selected_plugin() else {
         f.render_widget(
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .block(panel("Модуль", v)),
+            Paragraph::new(if v.plugins.is_empty() {
+                "Плагины не зарегистрированы\n\n[A] Добавить плагин"
+            } else {
+                "Нет плагинов, подходящих фильтру.\n\n[/] Изменить фильтр"
+            })
+            .wrap(Wrap { trim: false })
+            .block(panel("Модуль", v)),
             area,
         );
         return;
-    }
-    let Some(plugin) = v.plugins.get(v.plugin_selection) else {
-        return;
     };
-    if preview {
-        let parts = Layout::vertical([Constraint::Min(8), Constraint::Length(7)]).split(area);
-        plugin_inspector_text(f, parts[0], v, plugin, p);
-        f.render_widget(
-            Paragraph::new(plugin_preview(v))
-                .alignment(Alignment::Center)
-                .style(Style::default().fg(p.muted))
-                .block(panel("Предпросмотр модуля", v)),
-            parts[1],
-        );
-    } else {
-        plugin_inspector_text(f, area, v, plugin, p);
-    }
+    plugin_inspector_text(f, area, v, plugin, p);
 }
 
 fn plugin_inspector_text(
@@ -1886,14 +1900,6 @@ fn plugin_inspector_text(
     );
 }
 
-fn plugin_preview(v: &View) -> &'static str {
-    if v.settings.general.unicode {
-        "╭──────────────╮\n│    МОДУЛЬ    │\n│    ══════    │\n╰─●─●─●─●─●────╯"
-    } else {
-        "+--------------+\n|    МОДУЛЬ    |\n|    ======    |\n+--o-o-o-o-o---+"
-    }
-}
-
 fn plugins(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
     if area.width < 80 {
         plugin_list(f, area, v, p);
@@ -1910,7 +1916,7 @@ fn plugins(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
         area.height,
     );
     plugin_list(f, list, v, p);
-    plugin_inspector(f, inspector, v, p, area.width >= 110);
+    plugin_inspector(f, inspector, v, p);
 }
 fn experiment_view(f: &mut Frame, area: Rect, v: &View) {
     let text = v.experiment.as_ref().map_or_else(
@@ -2102,7 +2108,7 @@ fn overlay(f: &mut Frame, v: &View, status: &RuntimeStatus, c: &Config, p: &Pale
         Overlay::ExperimentCancel=>("Безопасная остановка","Остановить текущее задание? Уже записанный EEG и все маркеры сохранятся.\n[Y] Остановить   [N/Esc] Продолжить".into()),
         Overlay::Reset=>("Reset all settings","Reset every preference to defaults?\n[Y] Reset  [N] Return\nThis does not change experiment/DSP configuration. Save with S to persist.".into()),
         Overlay::Summary(s)=>("Recording complete",format!("{}\n\nEnter / Esc: close",summary(s))),
-        Overlay::Edit(target,text)=>("Edit",format!("{}\n\n{}\n\nEnter: apply | Esc: cancel\n{}",match target{EditTarget::Setting(field)=>field.name(),EditTarget::Session(_)=>"Session field (next recording)",EditTarget::Marker=>"Marker",EditTarget::PluginPath=>"Absolute or relative plugin directory"},text,v.message)),
+        Overlay::Edit(target,text)=>("Ввод",format!("{}\n\n{}\n\n[Enter] Применить  [Esc] Отмена\n{}",match target{EditTarget::Setting(field)=>field.name(),EditTarget::Session(_)=>"Поле сеанса",EditTarget::Marker=>"Маркер",EditTarget::PluginPath=>"Каталог плагина",EditTarget::PluginFilter=>"Фильтр по имени или ID"},text,v.message)),
     };
     let _ = c;
     f.render_widget(Clear, rect);
@@ -2263,7 +2269,7 @@ mod tests {
     }
 
     #[test]
-    fn plugins_use_list_inspector_and_preview_by_width() {
+    fn plugins_use_list_and_inspector_by_width() {
         let view = plugins_view(vec![plugin_info(
             "mu-erd",
             plugins::PluginState::Ready,
@@ -2272,14 +2278,13 @@ mod tests {
             None,
         )]);
         let wide = render_plugins(&view, 110);
-        assert!(wide.contains("Плагины · реестр"));
+        assert!(wide.contains("Плагины · 1 из 1"));
         assert!(wide.contains("Выбранный модуль"));
-        assert!(wide.contains("Предпросмотр модуля"));
+        assert!(!wide.contains("Предпросмотр модуля"));
         assert!(wide.contains("ГОТОВ · ВКЛ"));
 
         let medium = render_plugins(&view, 80);
         assert!(medium.contains("Выбранный модуль"));
-        assert!(!medium.contains("Предпросмотр модуля"));
         assert!(medium.contains("ГОТОВ · ВКЛ"));
 
         let compact = render_plugins(&view, 79);
@@ -2352,6 +2357,34 @@ mod tests {
     }
 
     #[test]
+    fn plugins_filter_and_scroll_indicators_keep_selection_visible() {
+        let mut view = plugins_view(
+            (0..12)
+                .map(|index| {
+                    plugin_info(
+                        &format!("module-{index}"),
+                        plugins::PluginState::Ready,
+                        true,
+                        &format!("Описание {index}"),
+                        None,
+                    )
+                })
+                .collect(),
+        );
+        view.plugin_selection = 11;
+        let scrolled = render_plugins(&view, 79);
+        assert!(scrolled.contains("↑ ещё"));
+        assert!(scrolled.contains("Плагины · 12 из 12"));
+
+        view.plugin_filter = "module-3".into();
+        view.ensure_visible_plugin_selection();
+        let filtered = render_plugins(&view, 80);
+        assert!(filtered.contains("Плагины · 1 из 1 · /module-3"));
+        assert!(filtered.contains("Модуль module-3"));
+        assert!(!filtered.contains("Модуль module-11"));
+    }
+
+    #[test]
     fn plugins_render_in_every_theme_and_ascii_mode() {
         let mut view = plugins_view(vec![plugin_info(
             "module",
@@ -2371,11 +2404,8 @@ mod tests {
                 view.settings.general.unicode = unicode;
                 let text = render_plugins(&view, 110);
                 assert!(text.contains("ГОТОВ · ВКЛ"));
-                assert!(text.contains(if unicode {
-                    "МОДУЛЬ"
-                } else {
-                    "+--------------+"
-                }));
+                assert!(text.contains("Выбранный модуль"));
+                assert!(!text.contains("Предпросмотр модуля"));
             }
         }
     }
