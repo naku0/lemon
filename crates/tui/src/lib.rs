@@ -1672,7 +1672,7 @@ impl View {
                 platform.add(text.trim()).map_err(|e| e.to_string())?;
                 self.plugins = platform.list();
                 self.plugin_selection = self.plugins.len().saturating_sub(1);
-                self.message = "Plugin registered; no code was run".into();
+                self.message = "Плагин добавлен в реестр; код плагина не запускался".into();
             }
             EditTarget::Session(index) => {
                 if status.recording_active || self.record_requested {
@@ -1977,12 +1977,19 @@ impl View {
         false
     }
     fn refresh_plugins(&mut self) {
+        let selected_id = self
+            .plugins
+            .get(self.plugin_selection)
+            .map(|plugin| plugin.id.clone());
         match plugins::Platform::open(&self.plugin_registry_path) {
             Ok(platform) => {
                 self.plugins = platform.list();
-                self.plugin_selection = self
-                    .plugin_selection
-                    .min(self.plugins.len().saturating_sub(1));
+                self.plugin_selection = selected_id
+                    .and_then(|id| self.plugins.iter().position(|plugin| plugin.id == id))
+                    .unwrap_or_else(|| {
+                        self.plugin_selection
+                            .min(self.plugins.len().saturating_sub(1))
+                    });
                 self.message = "Состояния плагинов обновлены; код плагинов не запускался".into();
             }
             Err(e) => self.message = e.to_string(),
@@ -3129,6 +3136,189 @@ mod tests {
         assert_eq!(v.plugins[0].state, plugins::PluginState::Unavailable);
         assert!(v.message.contains("Недоступны подключённые плагины"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugins_refresh_preserves_selection_and_never_runs_entrypoints() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "lemon-tui-plugin-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let marker = root.join("entrypoint-ran");
+        let first = root.join("first");
+        let second = root.join("second");
+        for (directory, id) in [(&first, "first"), (&second, "second")] {
+            std::fs::create_dir_all(directory).expect("plugin directory");
+            let entrypoint = directory.join("entrypoint.sh");
+            std::fs::write(
+                &entrypoint,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .expect("entrypoint");
+            std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o755))
+                .expect("entrypoint permissions");
+            std::fs::write(
+                directory.join("plugin.json"),
+                format!(
+                    r#"{{"schema_version":1,"id":"{id}","display_name":"{id}","version":"1.0.0","api_version":1,"description":"test plugin","entrypoint":{{"program":"entrypoint.sh"}}}}"#
+                ),
+            )
+            .expect("manifest");
+        }
+        let registry = root.join("plugins.json");
+        std::fs::write(
+            &registry,
+            format!(
+                r#"{{"schema_version":1,"plugins":[{{"id":"first","path":"{}","enabled":true}},{{"id":"second","path":"{}","enabled":true}}]}}"#,
+                first.display(),
+                second.display()
+            ),
+        )
+        .expect("registry");
+        let mut view = View::new(
+            &Config::default(),
+            UiOptions {
+                settings: Settings::default(),
+                settings_path: root.join("settings.json"),
+                interrupt: Arc::new(AtomicBool::new(false)),
+                data_directory_locked: false,
+                experiment_directory: "recordings".into(),
+                experiment_session_name: "session".into(),
+                plugin_registry_path: registry,
+                experiment: None,
+                presentation: TerminalPresentation::Inline,
+                guided: None,
+                sample_rate_source: "значение по умолчанию".into(),
+                sample_rate_base_hz: 250.0,
+                return_to_home: false,
+            },
+        );
+        view.plugin_selection = 1;
+        view.refresh_plugins();
+        assert_eq!(view.plugins[view.plugin_selection].id, "second");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        view.open_service_menu(ReturnContext::Home);
+        view.service.as_mut().expect("menu").page = ServicePage::Plugins;
+        view.service_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &RuntimeStatus::default(),
+            &tx,
+            &Config::default(),
+        );
+        assert!(matches!(view.overlay, Some(Overlay::PluginDetails)));
+        view.key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &RuntimeStatus::default(),
+            &tx,
+            &Config::default(),
+        );
+        view.service_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &RuntimeStatus::default(),
+            &tx,
+            &Config::default(),
+        );
+        assert!(
+            !marker.exists(),
+            "plugin entrypoint must not run while browsing"
+        );
+        assert!(
+            view.latest.is_none(),
+            "Plugins must not create a signal Runtime"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "Plugins must not send Runtime commands"
+        );
+
+        view.remove_plugin();
+        assert_eq!(view.plugins.len(), 1);
+        assert_eq!(view.plugins[view.plugin_selection].id, "first");
+        let before = view
+            .plugins
+            .iter()
+            .map(|plugin| plugin.id.clone())
+            .collect::<Vec<_>>();
+        let error = view.save_edit(
+            EditTarget::PluginPath,
+            root.join("missing").display().to_string(),
+            &RuntimeStatus::default(),
+            &tx,
+        );
+        assert!(error.is_err());
+        assert_eq!(
+            view.plugins
+                .iter()
+                .map(|plugin| plugin.id.clone())
+                .collect::<Vec<_>>(),
+            before
+        );
+        let malformed = root.join("malformed");
+        std::fs::create_dir_all(&malformed).expect("malformed directory");
+        std::fs::write(malformed.join("plugin.json"), "{").expect("malformed manifest");
+        let error = view.save_edit(
+            EditTarget::PluginPath,
+            malformed.display().to_string(),
+            &RuntimeStatus::default(),
+            &tx,
+        );
+        assert!(error.is_err());
+        assert_eq!(
+            view.plugins
+                .iter()
+                .map(|plugin| plugin.id.clone())
+                .collect::<Vec<_>>(),
+            before
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugins_return_to_general_menu_before_home_or_dashboard() {
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let status = RuntimeStatus::default();
+        let config = Config::default();
+        for context in [
+            ReturnContext::Home,
+            ReturnContext::Dashboard {
+                mode: DashboardMode::Demo,
+            },
+        ] {
+            let mut view = view();
+            view.open_service_menu(context);
+            view.service.as_mut().expect("menu").selection = 1;
+            view.service_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &status,
+                &tx,
+                &config,
+            );
+            assert_eq!(
+                view.service.as_ref().expect("plugins").page,
+                ServicePage::Plugins
+            );
+            view.service_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &status,
+                &tx,
+                &config,
+            );
+            assert_eq!(view.service.as_ref().expect("menu").page, ServicePage::Menu);
+            view.service_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &status,
+                &tx,
+                &config,
+            );
+            assert!(view.service.is_none());
+        }
     }
     #[test]
     fn settings_categories_keep_fields_accessible_and_lock_acquisition() {

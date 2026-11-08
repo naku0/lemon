@@ -1660,56 +1660,257 @@ fn settings(f: &mut Frame, area: Rect, v: &View, c: &Config, p: &Palette) {
         parts[1],
     );
 }
-fn plugins(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
+fn plugin_status(plugin: &plugins::PluginInfo) -> (&'static str, bool) {
+    match plugin.state {
+        plugins::PluginState::Ready if plugin.enabled => ("ГОТОВ · ВКЛ", true),
+        plugins::PluginState::Ready | plugins::PluginState::Disabled => ("ГОТОВ · ВЫКЛ", true),
+        plugins::PluginState::Unavailable => ("НЕДОСТУПЕН", false),
+        plugins::PluginState::Incompatible => ("НЕСОВМЕСТИМ", false),
+    }
+}
+
+fn plugin_status_color(plugin: &plugins::PluginInfo, p: &Palette) -> Color {
+    match plugin.state {
+        plugins::PluginState::Ready if plugin.enabled => p.good,
+        plugins::PluginState::Ready | plugins::PluginState::Disabled => p.muted,
+        plugins::PluginState::Unavailable => p.warning,
+        plugins::PluginState::Incompatible => p.error,
+    }
+}
+
+fn clip_end(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.into();
+    }
+    if width <= 1 {
+        return "…".into();
+    }
+    format!("{}…", text.chars().take(width - 1).collect::<String>())
+}
+
+fn clip_middle(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.into();
+    }
+    if width <= 1 {
+        return "…".into();
+    }
+    let left = (width - 1) / 2;
+    let right = width - 1 - left;
+    let chars = text.chars().collect::<Vec<_>>();
+    format!(
+        "{}…{}",
+        chars[..left].iter().collect::<String>(),
+        chars[chars.len() - right..].iter().collect::<String>()
+    )
+}
+
+fn wrapped_lines(text: &str, width: usize, limit: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for source_line in text.lines() {
+        let mut current = String::new();
+        for word in source_line.split_whitespace() {
+            let needed =
+                current.chars().count() + usize::from(!current.is_empty()) + word.chars().count();
+            if needed > width && !current.is_empty() {
+                lines.push(current);
+                current = String::new();
+                if lines.len() == limit {
+                    return lines;
+                }
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        if !current.is_empty() {
+            lines.push(current);
+            if lines.len() == limit {
+                return lines;
+            }
+        }
+    }
+    lines
+}
+
+fn plugin_name(plugin: &plugins::PluginInfo) -> &str {
+    plugin
+        .manifest
+        .as_ref()
+        .map_or(plugin.id.as_str(), |manifest| {
+            manifest.display_name.as_str()
+        })
+}
+
+fn plugin_list(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
+    let inner_width = area.width.saturating_sub(4) as usize;
     let mut lines = Vec::new();
     if v.plugins.is_empty() {
-        lines.push(Line::from(
-            "Плагины не зарегистрированы. Нажмите A, чтобы добавить локальный каталог плагина.",
-        ));
+        lines.push(Line::from("Плагины не зарегистрированы."));
+        lines.push(
+            Line::from("Нажмите [A], чтобы добавить плагин").style(Style::default().fg(p.muted)),
+        );
     }
     for (index, plugin) in v.plugins.iter().enumerate() {
-        let color = match plugin.state {
-            plugins::PluginState::Ready => p.good,
-            plugins::PluginState::Disabled => p.muted,
-            plugins::PluginState::Unavailable | plugins::PluginState::Incompatible => p.warning,
-        };
-        let name = plugin
+        let version = plugin
             .manifest
             .as_ref()
-            .map_or(plugin.id.as_str(), |m| m.display_name.as_str());
-        let version = plugin.manifest.as_ref().map_or("?", |m| m.version.as_str());
+            .map_or("?", |manifest| manifest.version.as_str());
+        let (status, ready) = plugin_status(plugin);
+        let reserved = version.chars().count() + status.chars().count() + 9;
+        let name = clip_end(plugin_name(plugin), inner_width.saturating_sub(reserved));
+        let marker = if index == v.plugin_selection {
+            ">"
+        } else {
+            " "
+        };
         lines.push(Line::from(vec![
+            Span::styled(format!("{marker} "), Style::default().fg(p.accent).bold()),
             Span::styled(
-                if index == v.plugin_selection {
-                    "> "
-                } else {
-                    "  "
-                },
-                Style::default().fg(p.accent).bold(),
+                name,
+                Style::default()
+                    .fg(if index == v.plugin_selection {
+                        p.accent
+                    } else {
+                        p.text
+                    })
+                    .bold(),
             ),
+            Span::raw(format!(" · v{version} · ")),
             Span::styled(
-                format!("{name} ({}) v{version} [{}]", plugin.id, plugin.state),
-                Style::default().fg(color).bold(),
+                format!("{} {status}", if ready { "●" } else { "!" }),
+                Style::default().fg(plugin_status_color(plugin, p)).bold(),
             ),
         ]));
-        lines.push(
-            Line::from(format!(
-                "    {} | checked {}",
-                plugin.path.display(),
-                plugins::checked_at_text(plugin.checked_at)
-            ))
-            .style(Style::default().fg(p.muted)),
-        );
-        if let Some(reason) = &plugin.reason {
-            lines.push(Line::from(format!("    {reason}")).style(Style::default().fg(p.warning)));
-        }
     }
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(panel("Плагины — локальный реестр", v)),
+            .block(panel("Плагины · реестр", v)),
         area,
     );
+}
+
+fn plugin_inspector(f: &mut Frame, area: Rect, v: &View, p: &Palette, preview: bool) {
+    if v.plugins.is_empty() {
+        let text = if preview {
+            format!(
+                "{}\n\nНажмите [A], чтобы добавить плагин",
+                plugin_preview(v)
+            )
+        } else {
+            "Плагины не зарегистрированы\n\n[A] Добавить плагин".into()
+        };
+        f.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: false })
+                .block(panel("Модуль", v)),
+            area,
+        );
+        return;
+    }
+    let Some(plugin) = v.plugins.get(v.plugin_selection) else {
+        return;
+    };
+    if preview {
+        let parts = Layout::vertical([Constraint::Min(8), Constraint::Length(7)]).split(area);
+        plugin_inspector_text(f, parts[0], v, plugin, p);
+        f.render_widget(
+            Paragraph::new(plugin_preview(v))
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(p.muted))
+                .block(panel("Предпросмотр модуля", v)),
+            parts[1],
+        );
+    } else {
+        plugin_inspector_text(f, area, v, plugin, p);
+    }
+}
+
+fn plugin_inspector_text(
+    f: &mut Frame,
+    area: Rect,
+    v: &View,
+    plugin: &plugins::PluginInfo,
+    p: &Palette,
+) {
+    let version = plugin
+        .manifest
+        .as_ref()
+        .map_or("?", |manifest| manifest.version.as_str());
+    let (status, ready) = plugin_status(plugin);
+    let width = area.width.saturating_sub(4) as usize;
+    let mut lines = vec![
+        Line::from(plugin_name(plugin)).style(Style::default().fg(p.accent).bold()),
+        Line::from(format!("Версия: {version}")),
+        Line::from(vec![
+            Span::raw("Статус: "),
+            Span::styled(
+                format!("{} {status}", if ready { "●" } else { "!" }),
+                Style::default().fg(plugin_status_color(plugin, p)).bold(),
+            ),
+        ]),
+    ];
+    if let Some(reason) = &plugin.reason {
+        lines.push(
+            Line::from(format!("Причина: {reason}"))
+                .style(Style::default().fg(plugin_status_color(plugin, p))),
+        );
+    }
+    if let Some(manifest) = &plugin.manifest {
+        lines.push(Line::from(""));
+        lines.push(Line::from("Описание:").style(Style::default().fg(p.muted)));
+        lines.extend(
+            wrapped_lines(&manifest.description, width, 3)
+                .into_iter()
+                .map(Line::from),
+        );
+    }
+    lines.push(Line::from(""));
+    lines.push(
+        Line::from(format!(
+            "Путь: {}",
+            clip_middle(&plugin.path.display().to_string(), width.saturating_sub(6))
+        ))
+        .style(Style::default().fg(p.muted)),
+    );
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(panel("Выбранный модуль", v)),
+        area,
+    );
+}
+
+fn plugin_preview(v: &View) -> &'static str {
+    if v.settings.general.unicode {
+        "╭──────────────╮\n│    МОДУЛЬ    │\n│    ══════    │\n╰─●─●─●─●─●────╯"
+    } else {
+        "+--------------+\n|    МОДУЛЬ    |\n|    ======    |\n+--o-o-o-o-o---+"
+    }
+}
+
+fn plugins(f: &mut Frame, area: Rect, v: &View, p: &Palette) {
+    if area.width < 80 {
+        plugin_list(f, area, v, p);
+        return;
+    }
+    let usable = area.width.saturating_sub(1);
+    let left_width = ((usable as u32 * 45) / 100).max(40) as u16;
+    let left_width = left_width.min(usable.saturating_sub(36));
+    let list = Rect::new(area.x, area.y, left_width, area.height);
+    let inspector = Rect::new(
+        area.x + left_width + 1,
+        area.y,
+        area.width.saturating_sub(left_width + 1),
+        area.height,
+    );
+    plugin_list(f, list, v, p);
+    plugin_inspector(f, inspector, v, p, area.width >= 110);
 }
 fn experiment_view(f: &mut Frame, area: Rect, v: &View) {
     let text = v.experiment.as_ref().map_or_else(
@@ -1895,7 +2096,7 @@ fn overlay(f: &mut Frame, v: &View, status: &RuntimeStatus, c: &Config, p: &Pale
     );
     let (title,text)=match overlay {
         Overlay::Details(field) => ("Setting details (read only)", format!("{}\n\n{}\n\n{}\n\nEnter / Esc: close", field.name(), field.value(&v.settings, c), field.hint())),
-        Overlay::PluginDetails => ("Plugin details",v.plugins.get(v.plugin_selection).map(|plugin|format!("Name: {}\nID: {}\nVersion: {}\nAPI: {}\nState: {}\nPath: {}\nLast check: {}\nReason: {}\n\nNo plugin code was loaded or run.",plugin.manifest.as_ref().map_or(plugin.id.as_str(),|m|m.display_name.as_str()),plugin.id,plugin.manifest.as_ref().map_or("?",|m|m.version.as_str()),plugin.manifest.as_ref().map_or("?".into(),|m|m.api_version.to_string()),plugin.state,plugin.path.display(),plugins::checked_at_text(plugin.checked_at),plugin.reason.as_deref().unwrap_or("—"))).unwrap_or_else(||"No plugin selected".into())),
+        Overlay::PluginDetails => ("Сведения о плагине",v.plugins.get(v.plugin_selection).map(|plugin|format!("Название: {}\nID: {}\nВерсия: {}\nAPI: {}\nСтатус: {}\nПуть: {}\nПоследняя проверка: {}\nПричина: {}\n\nКод плагина не загружался и не запускался.",plugin.manifest.as_ref().map_or(plugin.id.as_str(),|m|m.display_name.as_str()),plugin.id,plugin.manifest.as_ref().map_or("?",|m|m.version.as_str()),plugin.manifest.as_ref().map_or("?".into(),|m|m.api_version.to_string()),plugin.state,plugin.path.display(),plugins::checked_at_text(plugin.checked_at),plugin.reason.as_deref().unwrap_or("—"))).unwrap_or_else(||"Плагин не выбран".into())),
         Overlay::Help=>("LEMON Help",format!("Lightweight EEG Monitoring Of Neuroactivity\n\nTab / 1-8: screen | R: record | M: marker | Space: pause display | Q: quit\nSettings: Up/Down select; Enter edit; Left/Right change; S save; R reset group; Ctrl+R reset all.\nPlugins: A add; Space enable/disable; X remove from registry; R refresh.\nExperiment: Enter start; Space pause/resume timer; Esc cancel with confirmation.\nCurrent screen: {}\nWaveform: G Line/Points/Envelope; V raw/filtered/both; C channel; A scale; +/- seconds.\nBands: P absolute/relative/baseline; C channel. Recording: Up/Down, Enter edit.\nSources: D disconnect.\n\nRaw: original samples. Filtered: causal high-pass, low-pass and optional notch.\nTheta, Alpha/Mu and Beta are frequency-component power estimates.\nAlpha and Mu overlap (usually 8-13 Hz); electrode placement and experimental context distinguish them. 8-13 Hz alone is NOT MuERD.\n\nGood / Acceptable / Poor / Disconnected / Unknown: heuristic quality; not a validated clinical metric.\nPause affects display only. Raw recording continues. Gaps and absent baseline are never zeros.\nThis application is NOT a medical device. Serial clocks are reconstructed from the nominal rate; hardware timing is not verified.\n\nEsc closes Help; it does not exit LEMON.",["Sources","Waveform","Spectrum","Bands","Recording","Settings","Plugins","Experiment"][v.page])),
         Overlay::Quit=>("Confirm exit",if status.recording_active || v.record_requested{"Запись активна. Остановить запись и выйти?\n[Y] Да  [N] Вернуться\n\nQueued samples will be flushed before exit.".into()}else{"Exit LEMON?\n[Y] Yes  [N] Return".into()}),
         Overlay::ExperimentCancel=>("Безопасная остановка","Остановить текущее задание? Уже записанный EEG и все маркеры сохранятся.\n[Y] Остановить   [N/Esc] Продолжить".into()),
@@ -1948,6 +2149,7 @@ mod tests {
     use std::{
         path::{Path, PathBuf},
         sync::{atomic::AtomicBool, Arc},
+        time::SystemTime,
     };
 
     struct NoopFolderAccess;
@@ -2005,6 +2207,177 @@ mod tests {
                 return_to_home: false,
             },
         )
+    }
+
+    fn plugin_info(
+        id: &str,
+        state: plugins::PluginState,
+        enabled: bool,
+        description: &str,
+        reason: Option<&str>,
+    ) -> plugins::PluginInfo {
+        plugins::PluginInfo {
+            id: id.into(),
+            path: PathBuf::from(format!("/Users/example/very-long-plugin-path/{id}")),
+            enabled,
+            state,
+            manifest: Some(plugins::PluginManifest {
+                schema_version: 1,
+                id: id.into(),
+                display_name: format!("Модуль {id}"),
+                version: "0.2.0".into(),
+                api_version: 1,
+                description: description.into(),
+                entrypoint: plugins::Entrypoint {
+                    program: "entrypoint".into(),
+                    args: Vec::new(),
+                },
+            }),
+            reason: reason.map(str::to_owned),
+            checked_at: SystemTime::now(),
+        }
+    }
+
+    fn plugins_view(items: Vec<plugins::PluginInfo>) -> View {
+        let mut view = guided_runtime_view();
+        view.guided = None;
+        view.plugins = items;
+        view.open_service_menu(super::super::ReturnContext::Home);
+        view.service.as_mut().expect("service").page = super::super::ServicePage::Plugins;
+        view
+    }
+
+    fn render_plugins(view: &View, width: u16) -> String {
+        let config = Config::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, &config, &[], view, &RuntimeStatus::default(), 0))
+            .expect("plugins render");
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn plugins_use_list_inspector_and_preview_by_width() {
+        let view = plugins_view(vec![plugin_info(
+            "mu-erd",
+            plugins::PluginState::Ready,
+            true,
+            "Описание выбранного модуля",
+            None,
+        )]);
+        let wide = render_plugins(&view, 110);
+        assert!(wide.contains("Плагины · реестр"));
+        assert!(wide.contains("Выбранный модуль"));
+        assert!(wide.contains("Предпросмотр модуля"));
+        assert!(wide.contains("ГОТОВ · ВКЛ"));
+
+        let medium = render_plugins(&view, 80);
+        assert!(medium.contains("Выбранный модуль"));
+        assert!(!medium.contains("Предпросмотр модуля"));
+        assert!(medium.contains("ГОТОВ · ВКЛ"));
+
+        let compact = render_plugins(&view, 79);
+        assert!(!compact.contains("Выбранный модуль"));
+        assert!(compact.contains("ГОТОВ · ВКЛ"));
+        assert!(compact.contains("[Enter] Подробности"));
+    }
+
+    #[test]
+    fn plugins_inspector_tracks_selected_item_and_statuses_are_textual() {
+        let mut view = plugins_view(vec![
+            plugin_info(
+                "ready",
+                plugins::PluginState::Ready,
+                true,
+                "Первое описание",
+                None,
+            ),
+            plugin_info(
+                "disabled",
+                plugins::PluginState::Disabled,
+                true,
+                "Второе описание",
+                None,
+            ),
+            plugin_info(
+                "missing",
+                plugins::PluginState::Unavailable,
+                true,
+                "Третье описание",
+                Some("Файл entrypoint не найден"),
+            ),
+            plugin_info(
+                "old",
+                plugins::PluginState::Incompatible,
+                false,
+                "Четвёртое описание",
+                Some("Нужна другая версия API"),
+            ),
+        ]);
+        let all = render_plugins(&view, 110);
+        for status in ["ГОТОВ · ВКЛ", "ГОТОВ · ВЫКЛ", "НЕДОСТУПЕН", "НЕСОВМЕСТИМ"]
+        {
+            assert!(all.contains(status), "{all}");
+        }
+        view.plugin_selection = 2;
+        let selected = render_plugins(&view, 110);
+        assert!(selected.contains("Третье описание"));
+        assert!(selected.contains("Причина: Файл entrypoint не найден"));
+        assert!(!selected.contains("Первое описание"));
+    }
+
+    #[test]
+    fn plugins_empty_states_and_path_clipping_are_safe() {
+        let view = plugins_view(Vec::new());
+        for width in [110, 80, 79] {
+            let text = render_plugins(&view, width);
+            assert!(
+                text.contains("Плагины не зарегистрированы"),
+                "{width}: {text}"
+            );
+            assert!(text.contains("[A]"), "{width}: {text}");
+            assert!(!text.contains("Статус:"), "{width}: {text}");
+        }
+        let path = "/Users/example/very-long-plugin-path/mu-erd";
+        let clipped = clip_middle(path, 20);
+        assert!(clipped.starts_with("/Users"));
+        assert!(clipped.ends_with("mu-erd"));
+        assert!(clipped.chars().count() <= 20);
+    }
+
+    #[test]
+    fn plugins_render_in_every_theme_and_ascii_mode() {
+        let mut view = plugins_view(vec![plugin_info(
+            "module",
+            plugins::PluginState::Ready,
+            true,
+            "Описание",
+            None,
+        )]);
+        for theme in [
+            Theme::Dark,
+            Theme::Light,
+            Theme::HighContrast,
+            Theme::Monochrome,
+        ] {
+            view.settings.appearance.theme = theme;
+            for unicode in [true, false] {
+                view.settings.general.unicode = unicode;
+                let text = render_plugins(&view, 110);
+                assert!(text.contains("ГОТОВ · ВКЛ"));
+                assert!(text.contains(if unicode {
+                    "МОДУЛЬ"
+                } else {
+                    "+--------------+"
+                }));
+            }
+        }
     }
 
     #[test]
