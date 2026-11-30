@@ -908,7 +908,7 @@ pub fn analyze(
     fs::write(temp.join("summary.md"), summary_markdown(&md, &summary))
         .map_err(|e| e.to_string())?;
     let directory = output.commit()?;
-    Ok(AnalysisBundle { directory, summary })
+    Ok(AnalysisBundle::new(directory, summary))
 }
 #[allow(clippy::too_many_arguments)]
 fn build_summary(

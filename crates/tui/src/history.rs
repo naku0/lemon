@@ -58,12 +58,6 @@ impl BandHistory {
             self.points.pop_front();
         }
     }
-    pub fn len(&self) -> usize {
-        self.points.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.points.is_empty()
-    }
     pub fn latest_time(&self) -> Option<f64> {
         self.points.back().map(|p| p.time)
     }
@@ -149,11 +143,11 @@ mod tests {
             h.points.push_back(point(i as f64, Some(1.), 0));
             h.trim(i as f64, 3600.);
         }
-        assert_eq!(h.len(), 3601);
+        assert_eq!(h.points.len(), 3601);
         for _ in 0..20_000 {
             h.points.push_back(point(20000., Some(1.), 0));
             h.trim(20000., 3600.);
         }
-        assert_eq!(h.len(), MAX_POINTS);
+        assert_eq!(h.points.len(), MAX_POINTS);
     }
 }

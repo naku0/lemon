@@ -48,7 +48,12 @@ pub struct Cli {
 }
 #[derive(Debug, Subcommand)]
 pub enum Action {
-    /// Запустить live, demo, replay, анализ, study, эксперимент, плагин или отчёт
+    #[command(hide = true)]
+    Interactive {
+        #[arg(long)]
+        protocols_dir: Option<PathBuf>,
+    },
+    /// Открыть LEMON или запустить live, replay, анализ, эксперимент, плагин и отчёт
     Run {
         #[command(subcommand)]
         command: RunAction,
@@ -192,6 +197,12 @@ pub enum Action {
 /// Рабочие режимы LEMON.
 #[derive(Debug, Subcommand)]
 pub enum RunAction {
+    /// Пошаговый мастер новой EEG-сессии (также: lemon run)
+    #[command(hide = true)]
+    Interactive {
+        #[arg(long)]
+        protocols_dir: Option<PathBuf>,
+    },
     /// Принимать EEG из последовательного порта
     Live {
         /// Один порт с 1/2 каналами или два порта по одному каналу
@@ -332,6 +343,7 @@ impl Cli {
             }
         };
         self.command = Some(match command {
+            RunAction::Interactive { protocols_dir } => Action::Interactive { protocols_dir },
             RunAction::Demo => Action::Demo,
             RunAction::Live {
                 port,
@@ -476,6 +488,21 @@ impl Cli {
                 },
             },
         });
+    }
+}
+
+/// Select terminal presentation from the normalized user action. Configuration
+/// changes acquisition/DSP only and never changes this policy.
+pub fn terminal_presentation(cli: &Cli) -> Option<tui::TerminalPresentation> {
+    if cli.headless {
+        return None;
+    }
+    match cli.command.as_ref()? {
+        Action::Interactive { .. } => Some(tui::TerminalPresentation::Inline),
+        Action::Demo | Action::Live { .. } | Action::Replay { .. } | Action::Experiment { .. } => {
+            Some(tui::TerminalPresentation::Alternate)
+        }
+        _ => None,
     }
 }
 
@@ -699,6 +726,8 @@ pub struct Resolved {
     pub log: LogLevel,
     pub experiment_directory: String,
     pub experiment_session_name: String,
+    pub sample_rate_source: String,
+    pub sample_rate_base_hz: f64,
 }
 pub fn resolve(
     cli: &Cli,
@@ -721,6 +750,11 @@ pub fn resolve(
     } else {
         Config::default()
     };
+    let mut sample_rate_base_hz = experiment.source.sample_rate_hz;
+    let mut sample_rate_source = config_path
+        .as_ref()
+        .map(|path| format!("config JSON: {}", path.display()))
+        .unwrap_or_else(|| "значение по умолчанию".into());
     let mut settings = user.unwrap_or_else(|| {
         let mut s = Settings::default();
         s.general.fps = experiment.tui_hz;
@@ -745,6 +779,7 @@ pub fn resolve(
             }
             if let Some(rate) = sample_rate {
                 experiment.source.sample_rate_hz = *rate;
+                sample_rate_source = "переопределение CLI (--sample-rate)".into();
             }
             if let Some(delay) = startup_delay_ms {
                 experiment.source.serial_startup_delay_ms = *delay;
@@ -794,6 +829,8 @@ pub fn resolve(
             experiment.source.replay_path = directory.to_string_lossy().into_owned();
             experiment.source.channels = metadata.config.source.channels;
             experiment.source.sample_rate_hz = metadata.config.source.sample_rate_hz;
+            sample_rate_base_hz = metadata.config.source.sample_rate_hz;
+            sample_rate_source = "метаданные воспроизводимой записи".into();
             experiment.source.units = metadata.units;
             if config_path.is_none() {
                 experiment.processing = metadata.config.processing;
@@ -821,6 +858,8 @@ pub fn resolve(
                 experiment.source.replay_path = directory.to_string_lossy().into_owned();
                 experiment.source.channels = metadata.config.source.channels;
                 experiment.source.sample_rate_hz = metadata.config.source.sample_rate_hz;
+                sample_rate_base_hz = metadata.config.source.sample_rate_hz;
+                sample_rate_source = "метаданные воспроизводимой записи".into();
                 experiment.source.units = metadata.units;
             } else {
                 experiment.source.mode = "serial".into();
@@ -875,6 +914,8 @@ pub fn resolve(
         log,
         experiment_directory,
         experiment_session_name,
+        sample_rate_source,
+        sample_rate_base_hz,
     })
 }
 pub fn legacy_hint(args: &[String]) -> Option<&'static str> {
@@ -928,6 +969,82 @@ mod plugin_cli_tests {
             "{:?}|{:?}|{:?}|{}|{:?}|{}",
             cli.command, cli.config, cli.channels, cli.record, cli.duration, cli.headless
         )
+    }
+
+    fn presentation(args: &[&str]) -> Option<tui::TerminalPresentation> {
+        let mut cli = Cli::try_parse_from(args).expect("CLI");
+        cli.normalize_run();
+        terminal_presentation(&cli)
+    }
+
+    #[test]
+    fn terminal_presentation_follows_normalized_action_not_config() {
+        assert_eq!(
+            presentation(&["lemon", "run", "interactive"]),
+            Some(tui::TerminalPresentation::Inline)
+        );
+        assert_eq!(
+            presentation(&["lemon", "run", "interactive", "--config", "custom.json",]),
+            Some(tui::TerminalPresentation::Inline)
+        );
+        for args in [
+            vec!["lemon", "run", "demo"],
+            vec!["lemon", "run", "live", "--port", "serial"],
+            vec!["lemon", "run", "replay", "recording"],
+            vec![
+                "lemon",
+                "run",
+                "experiment",
+                "--protocol",
+                "protocol.json",
+                "--demo",
+            ],
+        ] {
+            assert_eq!(
+                presentation(&args),
+                Some(tui::TerminalPresentation::Alternate)
+            );
+        }
+        assert_eq!(presentation(&["lemon", "run", "demo", "--headless"]), None);
+        assert_eq!(
+            presentation(&["lemon", "run", "analyze", "recording"]),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_sample_rate_override_keeps_config_value_as_provenance_base() {
+        let path = std::env::temp_dir().join(format!(
+            "lemon-cli-provenance-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, r#"{"source":{"sample_rate_hz":200.0}}"#).expect("config fixture");
+        let mut cli = Cli::try_parse_from([
+            "lemon",
+            "run",
+            "live",
+            "--config",
+            path.to_str().expect("UTF-8 path"),
+            "--port",
+            "serial-test",
+            "--sample-rate",
+            "250",
+        ])
+        .expect("CLI");
+        cli.normalize_run();
+        let resolved = resolve(&cli, &Environment::default(), None, None).expect("resolve");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(resolved.experiment.source.sample_rate_hz, 250.0);
+        assert_eq!(resolved.sample_rate_base_hz, 200.0);
+        assert_eq!(
+            resolved.sample_rate_source,
+            "переопределение CLI (--sample-rate)"
+        );
     }
     #[test]
     fn parses_registry_commands() {

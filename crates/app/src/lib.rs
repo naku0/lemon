@@ -53,10 +53,10 @@ impl Runtime {
         let subscription = broadcast.subscribe(64);
         let consumer = broadcast.subscribe(64);
         let consumer_count = Arc::new(AtomicU64::new(0));
-        let consumer_dropped = consumer.dropped.clone();
+        let consumer_dropped = consumer.dropped_handle();
         let count = consumer_count.clone();
         let audit = thread::spawn(move || {
-            while let Ok(block) = consumer.receiver.recv() {
+            while let Ok(block) = consumer.recv() {
                 let _sequence = block.sequence;
                 count.fetch_add(1, Ordering::Relaxed);
             }
@@ -187,7 +187,7 @@ impl Worker {
         let path = self
             .writer
             .as_ref()
-            .map(|w| w.directory.join("raw.csv").display().to_string());
+            .map(|w| w.directory().join("raw.csv").display().to_string());
         let now = self.now();
         if path.is_some() {
             let s = self.status.lock().unwrap_or_else(|p| p.into_inner());
@@ -217,6 +217,15 @@ impl Worker {
     }
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::FlushRecording(reply) => {
+                let result = self
+                    .writer
+                    .as_mut()
+                    .ok_or_else(|| "Recording is not active".to_string())
+                    .and_then(|writer| writer.flush());
+                let _ = reply.send(result.clone());
+                result?;
+            }
             Command::StartRecording(request) => {
                 if self.writer.is_some() {
                     return self.event(
