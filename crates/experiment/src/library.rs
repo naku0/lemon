@@ -138,12 +138,6 @@ pub struct SessionItem {
     warnings: Vec<String>,
 }
 impl SessionItem {
-    pub fn order(&self) -> usize {
-        self.order
-    }
-    pub fn protocol_id(&self) -> &str {
-        &self.protocol_id
-    }
     pub fn name(&self) -> &str {
         &self.name
     }

@@ -87,14 +87,11 @@ pub enum UiAction {
     CancelExperiment,
     ContinueQueue,
     FinishSession,
-    ReplayInput(PathBuf),
     AnalyzeInput { input: PathBuf, output: PathBuf },
     ReplaySessionItem(usize),
     AnalyzeSessionItem(usize),
     LaunchDashboard(DashboardRequest),
     ReturnHome,
-    OpenPlugins,
-    OpenSettings,
     Exit,
 }
 
