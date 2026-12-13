@@ -34,10 +34,17 @@ impl Drop for Cartridge {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "replay_windows.rs"]
+mod replay_windows;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
+    use super::replay_windows::{self, Windows};
     use super::*;
     use core_types::{Broadcast, ProcessedSignalBlock, Subscription};
-    use plugins::live::{Discontinuity, Features, LiveRun, Metric, Status};
+    use plugins::live::{
+        Discontinuity, Features, LiveRun, Metric, Status, WindowFrame, WINDOW_PROTOCOL_VERSION,
+    };
     use std::{
         sync::{
             mpsc::{self, TryRecvError},
@@ -64,11 +71,15 @@ mod unix {
         let runtime = Runtime::start_with_bus(config.clone(), source, record, bus)?;
         let status = runtime.status.clone();
         let mut bridge = Bridge::new(config);
+        let config = config.clone();
         let (toggle, requests) = mpsc::sync_channel(2);
         let shared = Arc::new(Mutex::new(ReplayPanelSnapshot::default()));
         let output = shared.clone();
         let worker = thread::spawn(move || {
             let mut active = None;
+            let mut windows = None;
+            let mut want_windows = false;
+            let mut tail_sent = false;
             let mut wanted = false;
             let mut waiting = None;
             let mut final_frame = None;
@@ -86,12 +97,13 @@ mod unix {
                 let deadline = eof.map(|at| at + EOF_EXCHANGE_BUDGET);
                 match requests.try_recv() {
                     Err(TryRecvError::Disconnected) => break,
-                    Ok(()) if wanted => {
+                    Ok(mode) if wanted => {
                         wanted = false;
                         if let Some(run) = active.take() {
                             stop(run);
                         }
                         waiting = None;
+                        windows = None;
                         current.panel = None;
                         current.unknown_frame = None;
                         current.gaps.plugin_dropped_frames = 0;
@@ -100,8 +112,19 @@ mod unix {
                         } else {
                             Stage::Stopped
                         };
+                        if eof.is_none() && !finished && want_windows != mode {
+                            want_windows = mode;
+                            current.windows = mode;
+                            tail_sent = false;
+                            final_frame = None;
+                            wanted = true;
+                            current.state = Stage::Waiting;
+                        }
                     }
-                    Ok(()) if !finished && eof.is_none() => {
+                    Ok(mode) if !finished && eof.is_none() => {
+                        want_windows = mode;
+                        current.windows = mode;
+                        tail_sent = false;
                         wanted = true;
                         waiting = None;
                         final_frame = None;
@@ -117,7 +140,17 @@ mod unix {
                     && !bridge.channels.is_empty()
                     && deadline.is_none_or(|end| Instant::now() < end)
                 {
-                    match bridge.start(&registry) {
+                    let started = if want_windows {
+                        bridge
+                            .start_windows(&registry, &config)
+                            .map(|(run, builder)| {
+                                windows = Some(builder);
+                                run
+                            })
+                    } else {
+                        bridge.start(&registry)
+                    };
+                    match started {
                         Ok(run) => active = Some(run),
                         Err(error) => {
                             wanted = false;
@@ -157,28 +190,54 @@ mod unix {
                         _ => {}
                     }
                 }
-                drain(&input, deadline, |block, dropped| {
-                    if let Some(item) = bridge.convert(block, dropped, lost) {
-                        if wanted && eof.is_none() {
-                            // Retain the newest candidate while the handshake is in flight.
-                            final_frame = Some(item.0.frame);
-                            waiting = Some(item);
-                            if let Some(run) = &active {
-                                submit_pending(run, &mut waiting, &mut current, &mut wanted);
-                            }
-                        }
+                let accept_power = wanted && eof.is_none();
+                let mut queue = |delivery: Frame, dropped| {
+                    final_frame = Some(match &delivery {
+                        Frame::Power(frame) => frame.frame,
+                        Frame::Window(frame) => frame.frame,
+                    });
+                    waiting = Some((
+                        delivery,
+                        Discontinuity {
+                            source_lost_samples: lost,
+                            bridge_dropped_blocks: dropped,
+                            plugin_dropped_frames: 0,
+                        },
+                    ));
+                    if let Some(run) = &active {
+                        submit_pending(run, &mut waiting, &mut current, &mut wanted);
+                    }
+                };
+                let drained = drain(&input, deadline, |block, dropped| {
+                    let power = bridge.convert(block, dropped, lost);
+                    if let Some(builder) = &mut windows {
+                        builder.push(block, dropped, &mut |frame| {
+                            queue(Frame::Window(frame), dropped)
+                        });
+                    } else if let Some((frame, _)) = power.filter(|_| accept_power) {
+                        queue(Frame::Power(frame), dropped);
                     }
                 });
+                if let Some(builder) = &mut windows {
+                    if eof.is_some() && drained && !tail_sent {
+                        builder.finish(|frame| queue(Frame::Window(frame), input.dropped_count()));
+                        tail_sent = true;
+                    }
+                }
                 current.gaps.source_lost_samples = lost;
                 current.gaps.bridge_dropped_blocks = input.dropped_count();
                 if !wanted {
+                    windows = None;
                     if let Some(run) = active.take() {
                         stop(run);
                     }
                 }
-                if let Some(eof) =
-                    eof.filter(|_| !matches!(current.state, Stage::Finished(_) | Stage::Failed(_)))
-                {
+                if let Some(eof) = eof.filter(|_| {
+                    (!want_windows
+                        || tail_sent
+                        || deadline.is_some_and(|end| Instant::now() >= end))
+                        && !matches!(current.state, Stage::Finished(_) | Stage::Failed(_))
+                }) {
                     if let Some(run) = &active {
                         run.finish_at(eof + EOF_EXCHANGE_BUDGET, final_frame);
                         if let Some(panel) = run.final_panel().or_else(|| {
@@ -239,7 +298,11 @@ mod unix {
         let _ = run.stop();
     }
 
-    type Delivery = (Features, Discontinuity);
+    enum Frame {
+        Power(Features),
+        Window(WindowFrame),
+    }
+    type Delivery = (Frame, Discontinuity);
 
     fn submit_pending(
         run: &LiveRun,
@@ -247,9 +310,16 @@ mod unix {
         current: &mut ReplayPanelSnapshot,
         wanted: &mut bool,
     ) {
-        if run.status() == Status::Ready {
+        let status = run.status();
+        if status == Status::Ready
+            || (status == Status::Starting && matches!(pending, Some((Frame::Window(_), _))))
+        {
             if let Some((frame, gaps)) = pending.take() {
-                if let Err(error) = run.submit_with_discontinuity(frame, gaps) {
+                let result = match frame {
+                    Frame::Power(frame) => run.submit_with_discontinuity(frame, gaps),
+                    Frame::Window(frame) => run.submit_window(frame, gaps),
+                };
+                if let Err(error) = result {
                     current.state = Stage::Failed(error.to_string());
                     *wanted = false;
                 }
@@ -269,7 +339,7 @@ mod unix {
             match input.try_recv_with_drops() {
                 Ok((block, dropped)) => receive(&block, dropped),
                 Err(TryRecvError::Disconnected) => return true,
-                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Empty) => return true,
             }
         }
         false
@@ -343,12 +413,44 @@ mod unix {
                 .map_err(|error| error.to_string())
         }
 
+        fn start_windows(
+            &self,
+            registry: &std::path::Path,
+            config: &Config,
+        ) -> Result<(LiveRun, Windows)> {
+            let platform = plugins::Platform::open(registry).map_err(|error| error.to_string())?;
+            let candidates: Vec<_> = platform
+                .list()
+                .into_iter()
+                .filter(|plugin| {
+                    plugin.enabled
+                        && plugin.manifest.as_ref().is_some_and(|manifest| {
+                            manifest.protocol_version == Some(WINDOW_PROTOCOL_VERSION)
+                        })
+                })
+                .collect();
+            let [plugin] = candidates.as_slice() else {
+                return Err("Для окон Replay включите ровно один картридж с IPC 2".into());
+            };
+            let request = plugin
+                .manifest
+                .as_ref()
+                .and_then(|manifest| manifest.capability.as_ref())
+                .and_then(|capability| capability.window.clone())
+                .ok_or("Картридж IPC 2 не объявил каналы и представления")?;
+            let input = replay_windows::input(config, request, &self.channels)?;
+            let run = platform
+                .start_window_panel(&plugin.id, input.clone())
+                .map_err(|error| error.to_string())?;
+            Ok((run, Windows::new(input, self.origin_ns.unwrap_or_default())))
+        }
+
         fn convert(
             &mut self,
             block: &ProcessedSignalBlock,
             bridge_drops: u64,
             source_lost: u64,
-        ) -> Option<Delivery> {
+        ) -> Option<(Features, Discontinuity)> {
             let origin = *self.origin_ns.get_or_insert(block.started_at);
             if self.channels.is_empty() {
                 self.channels = block

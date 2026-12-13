@@ -1920,9 +1920,13 @@ impl View {
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => return self.request_quit(status),
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
             KeyCode::Char('6') if self.replay_panel.is_some() => self.page = 5,
-            KeyCode::Char('k' | 'K') if self.page == 5 && self.replay_panel.is_some() => {
+            KeyCode::Char('k' | 'K' | 'w' | 'W')
+                if self.page == 5 && self.replay_panel.is_some() =>
+            {
                 if let Some(panel) = &self.replay_panel {
-                    let _ = panel.toggle.try_send(());
+                    let _ = panel
+                        .toggle
+                        .try_send(matches!(key.code, KeyCode::Char('w' | 'W')));
                 }
             }
             KeyCode::Tab => {

@@ -62,6 +62,7 @@ impl Drop for Fixture {
     }
 }
 
+#[track_caller]
 fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
@@ -147,13 +148,30 @@ fn ordered_panels_recover_and_registry_remains_passive() {
     submit(&run, 41, 0);
     wait_for(|| run.written_frame().filter(|(frame, _)| *frame == 41));
     submit(&run, 42, 0);
-    wait_for(|| (run.unknown_frame() == Some(999)).then_some(()));
-    let panel = run.panel().expect("fixture invariant");
+    let panel = wait_for(|| {
+        assert_eq!(
+            run.status(),
+            Status::Ready,
+            "{}",
+            String::from_utf8_lossy(&run.stderr_tail())
+        );
+        run.panel()
+            .filter(|p| p.frame == 42 && run.unknown_frame() == Some(999))
+    });
     assert_eq!(panel.text, "accepted");
     assert_eq!(panel.time_ns, 42_000);
     submit(&run, 43, 7);
     assert_eq!(
-        wait_for(|| run.panel().filter(|p| p.frame == 43)).text,
+        wait_for(|| {
+            assert_eq!(
+                run.status(),
+                Status::Ready,
+                "{}",
+                String::from_utf8_lossy(&run.stderr_tail())
+            );
+            run.panel().filter(|p| p.frame == 43)
+        })
+        .text,
         "7/0"
     );
     run.stop().expect("fixture invariant");
@@ -296,4 +314,148 @@ fn eof_with_a_full_stdin_pipe_still_reaps_the_process() {
         "{:?}",
         eof.elapsed()
     );
+}
+
+#[test]
+fn ipc_two_delivers_bounded_windows_and_preserves_counters_after_eviction() {
+    use plugins::live::{
+        SignalStream, WindowData, WindowFrame, WindowInput, WindowIssue, WindowReason,
+        WindowRequest,
+    };
+
+    let _guard = EXCLUSIVE.lock().expect("fixture invariant");
+    let fixture = Fixture::new();
+    let mut platform = fixture.platform();
+    for (id, streams) in [
+        ("raw", vec![SignalStream::Raw]),
+        ("filtered", vec![SignalStream::Filtered]),
+        ("both", vec![SignalStream::Raw, SignalStream::Filtered]),
+    ] {
+        let dir = fixture.0.join(id);
+        fs::create_dir(&dir).expect("package");
+        let executable = dir.join("fixture");
+        fs::write(&executable, r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+hello = json.loads(sys.stdin.readline())
+assert set(hello) == {"type", "version", "run_id", "context", "input"}
+assert hello["version"] == 2 and hello["context"] == "replay"
+run = hello["run_id"]
+streams = hello["input"]["streams"]
+assert hello["input"]["channel_ids"] == ["A0", "A2"]
+assert hello["input"]["window_samples"] == 500
+print(json.dumps(dict(type="ready", run_id=run, accepted=True, version=2, reason_code=None)), flush=True)
+for line in sys.stdin.buffer:
+    f = json.loads(line)
+    assert f["run_id"] == run
+    if f["type"] == "stop": break
+    if f["type"] == "signal_window":
+        assert set(streams) == set(f) & {"raw", "filtered"}
+        for k in streams:
+            assert len(f[k]) == 2 and all(len(row) == 500 for row in f[k])
+        text = f'{len(line)}/{f["bridge_dropped_blocks"]}/{f["plugin_dropped_frames"]}'
+    else:
+        assert set(f) == {"type", "run_id", "frame_id", "start_ns", "end_ns", "bridge_dropped_blocks", "plugin_dropped_frames", "issues"}
+        assert f["issues"] == [dict(channel_id="A2", reason="InsufficientData")]
+        text = "rejected"
+    print(json.dumps(dict(type="panel", run_id=run, source_frame_id=f["frame_id"], text=text)), flush=True)
+Path("stopped").touch()
+"#).expect("fixture executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).expect("executable");
+        let request = WindowRequest {
+            streams,
+            channel_ids: vec!["A0".into(), "A2".into()],
+        };
+        fs::write(
+            dir.join("plugin.json"),
+            serde_json::json!({
+                "schema_version":2, "protocol_version":2, "id":id, "display_name":id,
+                "version":"1", "description":"window fixture",
+                "capability":{"kind":"live_panel","window":request},
+                "entrypoint":{"program":"fixture"}
+            })
+            .to_string(),
+        )
+        .expect("manifest");
+        platform.add(&dir).expect("register");
+        assert!(platform.start_live(id).is_err());
+        let run = platform
+            .start_window_panel(
+                id,
+                WindowInput {
+                    request: request.clone(),
+                    units: vec![None, None],
+                    sample_rate_hz: 250.,
+                    window_samples: 500,
+                    hop_samples: 50,
+                    dsp_version: 3,
+                    windowing_version: 1,
+                },
+            )
+            .expect("start window panel");
+        wait_for(|| match run.status() {
+            Status::Ready => Some(()),
+            Status::Starting => None,
+            status => panic!("{status:?}"),
+        });
+        let send = |frame, data| {
+            run.submit_window(
+                WindowFrame {
+                    frame,
+                    start_ns: 0,
+                    end_ns: 1_996_000_000,
+                    data,
+                },
+                Discontinuity {
+                    bridge_dropped_blocks: 7,
+                    ..Default::default()
+                },
+            )
+            .expect("window")
+        };
+        let signal = || WindowData::Signal {
+            segment_ids: vec![0, 0],
+            raw: request
+                .streams
+                .contains(&SignalStream::Raw)
+                .then(|| vec![vec![f64::MAX; 500]; 2]),
+            filtered: request
+                .streams
+                .contains(&SignalStream::Filtered)
+                .then(|| vec![vec![-f64::MAX; 500]; 2]),
+        };
+        let rejected = || {
+            WindowData::Rejected(vec![WindowIssue {
+                channel_id: "A2".into(),
+                reason: WindowReason::InsufficientData,
+            }])
+        };
+        let at = Instant::now();
+        send(1, signal());
+        let first = wait_for(|| run.panel());
+        let (size, counters) = first.text.split_once('/').expect("size and counters");
+        let size: usize = size.parse().expect("size");
+        assert!(size <= 128 * 1024);
+        assert_eq!(counters, "7/0");
+        eprintln!(
+            "IPC 2 {id} 2 × 500: {size} bytes including LF, submit→panel {:?}",
+            first.received_at - at
+        );
+        send(2, rejected());
+        send(3, signal());
+        let panel = wait_for(|| run.panel().filter(|panel| panel.frame == 3));
+        assert!(panel.text.ends_with("/7/1"), "{}", panel.text);
+        send(6, signal());
+        let coalesced = wait_for(|| run.panel().filter(|panel| panel.frame == 6));
+        assert!(coalesced.text.ends_with("/7/3"), "{}", coalesced.text);
+        send(7, rejected());
+        let eof = Instant::now();
+        run.finish_at(eof + Duration::from_millis(750), Some(7));
+        let panel = wait_for(|| run.final_panel());
+        assert_eq!(panel.text, "rejected");
+        assert_eq!(panel.time_ns, 1_996_000_000);
+        run.stop().expect("stop");
+        assert!(eof.elapsed() < Duration::from_secs(1));
+        assert!(dir.join("stopped").is_file());
+    }
 }

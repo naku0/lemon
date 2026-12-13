@@ -1,0 +1,13 @@
+{
+  "schema_version": 2,
+  "id": "replay-windows",
+  "display_name": "Replay Window Check",
+  "version": "0.1.0",
+  "description": "Проверка доставки стандартных окон Replay.",
+  "protocol_version": 2,
+  "capability": {
+    "kind": "live_panel",
+    "window": {"channel_ids": ["A0", "A2"], "streams": ["raw", "filtered"]}
+  },
+  "entrypoint": {"program": "window_panel.py"}
+}

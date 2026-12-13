@@ -266,7 +266,7 @@ pub(super) fn draw(
         _ => experiment_view(f, parts[2], v),
     }
     let commands = if v.page == 5 && v.replay_panel.is_some() {
-        "[K] Запустить / остановить · [Tab] Экран · [Q] Выход"
+        "[K] Mu · [W] Окна Raw/Filtered · повторное нажатие останавливает · [Q] Выход"
     } else if v.page == 5 {
         "Tab Screen  Up/Down Select  Enter Edit  Left/Right Change  Space Toggle  S Save  R Reset group  ? Help  Q Quit"
     } else if v.page == 6 {
@@ -1197,7 +1197,17 @@ fn replay_mu(f: &mut Frame, area: Rect, v: &View) {
         "\nПропуски записи: {} · мост: {} · модуль: {}",
         gaps.source_lost_samples, gaps.bridge_dropped_blocks, gaps.plugin_dropped_frames
     ));
-    para(f, area, "Mu", body, v);
+    para(
+        f,
+        area,
+        if snapshot.windows {
+            "Окна Replay · IPC 2"
+        } else {
+            "Mu"
+        },
+        body,
+        v,
+    );
 }
 
 fn spectrum(f: &mut Frame, area: Rect, v: &View, c: &Config, p: &Palette) {

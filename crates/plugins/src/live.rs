@@ -4,6 +4,82 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const WINDOW_PROTOCOL_VERSION: u32 = 2;
+pub const MAX_WINDOW_SAMPLES: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalStream {
+    Raw,
+    Filtered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowRequest {
+    pub streams: Vec<SignalStream>,
+    pub channel_ids: Vec<String>,
+}
+
+impl WindowRequest {
+    fn valid(&self) -> bool {
+        (1..=2).contains(&self.streams.len())
+            && (1..=2).contains(&self.channel_ids.len())
+            && self.streams.iter().collect::<HashSet<_>>().len() == self.streams.len()
+            && self.channel_ids.iter().collect::<HashSet<_>>().len() == self.channel_ids.len()
+            && self
+                .channel_ids
+                .iter()
+                .all(|id| !id.is_empty() && valid_text(id, 64))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowInput {
+    #[serde(flatten)]
+    pub request: WindowRequest,
+    pub units: Vec<Option<String>>,
+    pub sample_rate_hz: f64,
+    pub window_samples: usize,
+    pub hop_samples: usize,
+    pub dsp_version: u32,
+    pub windowing_version: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum WindowReason {
+    MissingSample,
+    TimestampMismatch,
+    SegmentBreak,
+    FilterWarmup,
+    LowQuality,
+    InvalidSample,
+    InsufficientData,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowIssue {
+    pub channel_id: String,
+    pub reason: WindowReason,
+}
+
+#[derive(Debug, Clone)]
+pub enum WindowData {
+    Signal {
+        segment_ids: Vec<u64>,
+        raw: Option<Vec<Vec<f64>>>,
+        filtered: Option<Vec<Vec<f64>>>,
+    },
+    Rejected(Vec<WindowIssue>),
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowFrame {
+    pub frame: u64,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub data: WindowData,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,17 +92,14 @@ pub enum Input {
 #[serde(deny_unknown_fields)]
 pub struct Capability {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowRequest>,
 }
 
 pub(crate) fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
-    let bad = |message| PlatformError::Manifest(message);
-    if manifest.protocol_version != Some(PROTOCOL_VERSION) {
-        return Err(bad(format!(
-            "incompatible protocol_version {:?}; expected {PROTOCOL_VERSION}",
-            manifest.protocol_version
-        )));
-    }
+    let bad = PlatformError::Manifest;
     let capability = manifest
         .capability
         .as_ref()
@@ -37,18 +110,26 @@ pub(crate) fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
             capability.kind
         )));
     }
-    if manifest.api_version != 0 || !valid_inputs(&capability.inputs) {
+    let valid = match manifest.protocol_version {
+        Some(PROTOCOL_VERSION) => {
+            capability.inputs == [Input::Features] && capability.window.is_none()
+        }
+        Some(WINDOW_PROTOCOL_VERSION) => {
+            capability.inputs.is_empty()
+                && capability.window.as_ref().is_some_and(WindowRequest::valid)
+        }
+        version => {
+            return Err(bad(format!(
+                "incompatible protocol_version {version:?}; expected 1 or 2"
+            )))
+        }
+    };
+    if manifest.api_version != 0 || !valid {
         return Err(bad(
-            "live_panel requires features input and no v1 api_version".into(),
+            "live_panel has invalid input requirements for the requested IPC version".into(),
         ));
     }
     Ok(())
-}
-
-fn valid_inputs(inputs: &[Input]) -> bool {
-    inputs == [Input::Features]
-        && inputs.len() <= 2
-        && inputs.iter().collect::<HashSet<_>>().len() == inputs.len()
 }
 
 #[derive(Debug, Clone)]

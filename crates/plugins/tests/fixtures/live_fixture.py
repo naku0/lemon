@@ -58,6 +58,7 @@ for line in sys.stdin:
                         "bridge_dropped_blocks", "plugin_dropped_frames"}
     assert msg["metrics"][0]["unit"] == "ratio"
     if mode == "order" and frame == 42:
+        panel(41, "first")
         panel(42, "accepted")
         panel(41, "old")
         panel(999, "unknown")

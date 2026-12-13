@@ -873,7 +873,7 @@ pub fn analyze(
             files
         },
         psd_units: "Processor PSD units (signal units squared/Hz)".into(),
-        dsp_algorithm_version: 3,
+        dsp_algorithm_version: processing::DSP_ALGORITHM_VERSION,
         windowing_algorithm_version: processing::windows::WINDOWING_ALGORITHM_VERSION,
         psd_algorithm_version: processing::PSD_ALGORITHM_VERSION,
         processing_mode: "causal_live_compatible".into(),

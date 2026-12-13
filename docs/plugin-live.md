@@ -43,3 +43,36 @@ cargo test --locked -p plugins --test live_cartridge
 cargo build --locked
 python3 scripts/replay_cartridge_smoke.py
 ```
+
+## IPC 2 · окна Replay
+
+На вкладке `6 Mu` клавиша `W` запускает включённый картридж с IPC 2. Для выбора оставьте включённым один такой картридж. Повторное нажатие останавливает его. `K` переключает на картридж Mu с IPC 1.
+
+```bash
+target/debug/lemon plugins add examples/plugins/replay-windows
+target/debug/lemon run replay /path/to/recording
+```
+
+Эталонный пакет запрашивает каналы `A0` и `A2`. Укажите фактические ID записи в `capability.window.channel_ids` манифеста. В `capability.window.streams` укажите `["raw"]`, `["filtered"]` или оба значения. В лабораторном примере нужен Python 3.
+
+Manifest использует `schema_version: 2` и `protocol_version: 2`. В `hello.input` передаются `streams`, `channel_ids`, `units`, `sample_rate_hz`, `window_samples`, `hop_samples`, `dsp_version` и `windowing_version`. `ready.version` при принятии равен 2. Размер, шаг и параметры DSP берутся из сохранённой записи, включая Replay с `--config`. Скорость Replay меняет только темп чтения.
+
+`signal_window` содержит включительные границы общей сетки `start_ns` и `end_ns`, `segment_ids` и только запрошенные матрицы `raw` и/или `filtered`. Порядок строк соответствует `channel_ids`, в каждой строке ровно `window_samples` отсчётов. Допуск позиции составляет 0,51 периода. `window_rejected` содержит те же поля идентификации и границ, но вместо матриц и `segment_ids` содержит `issues` с `channel_id` и `reason`. В протоколе есть причины `MissingSample`, `TimestampMismatch`, `SegmentBreak`, `FilterWarmup`, `LowQuality`, `InvalidSample` и `InsufficientData`. Прогрев фильтра не мешает Raw-only. Обе формы передают счётчики `bridge_dropped_blocks` и `plugin_dropped_frames`. Панель ссылается на полностью отправленный `frame_id` любой формы, а её время соответствует правой границе окна.
+
+Пределы прототипа составляют два канала, 500 отсчётов на канал и 128 КиБ вместе с LF для `signal_window`. Предел 16 КиБ и правила остановки из IPC 1 действуют для остальных сообщений. Незавершённый хвост становится отклонённым кандидатом. Счётчик очереди учитывает вытеснение принятого или отклонённого окна. После EOF панель сохраняет последнее валидное состояние и время. В IPC нет пути к записи.
+
+```bash
+cargo test --locked -p plugins --test live_cartridge ipc_two -- --nocapture
+python3 scripts/replay_windows_smoke.py
+python3 scripts/replay_cartridge_smoke.py
+```
+
+Замер тестового процесса на двух каналах по 500 отсчётов. Размер включает LF. Задержка измерена от подачи первого окна транспортному слою до принятия панели, без прогрева DSP и ожидания следующего окна.
+
+| Вход | Байты NDJSON | macOS ARM64 | Linux ARM64 в Docker |
+| --- | ---: | ---: | ---: |
+| Raw | 24 203 | 13,1 мс | 14,3 мс |
+| Filtered | 25 208 | 7,4 мс | 12,9 мс |
+| Raw + Filtered | 49 220 | 10,7 мс | 11,9 мс |
+
+Это отдельные замеры отладочной сборки для тестового набора чисел. Размер зависит от представления значений, задержка зависит от нагрузки и работы модуля.

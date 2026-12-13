@@ -78,9 +78,17 @@ pub enum Status {
     Failed(String),
 }
 
+struct QueuedFrame {
+    frame: u64,
+    time_ns: u64,
+    bridge_dropped: u64,
+    body: serde_json::Value,
+    limit: usize,
+}
+
 struct State {
     status: Status,
-    queue: VecDeque<(Features, u64)>,
+    queue: VecDeque<QueuedFrame>,
     written: Option<(u64, Instant)>,
     cutoff: Option<(Instant, Option<u64>)>,
     final_panel: Option<Panel>,
@@ -94,6 +102,7 @@ struct State {
 
 pub struct LiveRun {
     id: String,
+    window_input: Option<WindowInput>,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -102,6 +111,14 @@ pub struct LiveRun {
 impl Platform {
     /// Start a registered, enabled live panel. Poll status for the handshake result.
     pub fn start_live(&self, id: &str) -> Result<LiveRun> {
+        self.start_replay_panel(id, None)
+    }
+
+    pub fn start_window_panel(&self, id: &str, input: WindowInput) -> Result<LiveRun> {
+        self.start_replay_panel(id, Some(input))
+    }
+
+    fn start_replay_panel(&self, id: &str, input: Option<WindowInput>) -> Result<LiveRun> {
         let entry = self
             .registry
             .plugins
@@ -116,18 +133,50 @@ impl Platform {
             ));
         }
         let manifest = info.manifest.expect("ready plugin has a manifest");
-        if manifest.capability.is_none() {
-            return Err(PlatformError::Execution(
-                "plugin does not provide live_panel".into(),
-            ));
+        let version = if input.is_some() {
+            WINDOW_PROTOCOL_VERSION
+        } else {
+            PROTOCOL_VERSION
+        };
+        let capability = manifest
+            .capability
+            .as_ref()
+            .filter(|_| manifest.protocol_version == Some(version))
+            .ok_or_else(|| {
+                PlatformError::Execution(format!(
+                    "plugin does not provide IPC {version} live_panel"
+                ))
+            })?;
+        if let Some(input) = &input {
+            if capability.window.as_ref() != Some(&input.request)
+                || input.units.len() != input.request.channel_ids.len()
+                || input
+                    .units
+                    .iter()
+                    .flatten()
+                    .any(|unit| !valid_text(unit, 64))
+                || !input.sample_rate_hz.is_finite()
+                || input.sample_rate_hz <= 0.
+                || !(1..=MAX_WINDOW_SAMPLES).contains(&input.window_samples)
+                || !(1..=input.window_samples).contains(&input.hop_samples)
+                || input.dsp_version == 0
+                || input.windowing_version == 0
+            {
+                return Err(PlatformError::Execution(
+                    "recording is incompatible with the requested window input".into(),
+                ));
+            }
         }
         let program = resolve_program(&info.path, &manifest.entrypoint.program)?;
         let slot = Slot::acquire()?;
         let run_id = new_run_id().map_err(|error| PlatformError::Execution(error.to_string()))?;
-        let hello = line(&serde_json::json!({
-            "type":"hello", "run_id":run_id, "version":PROTOCOL_VERSION, "context":"replay"
-        }))
-        .map_err(PlatformError::Execution)?;
+        let mut hello = serde_json::json!({
+            "type":"hello", "run_id":run_id, "version":version, "context":"replay"
+        });
+        if let Some(input) = &input {
+            hello["input"] = serde_json::json!(input);
+        }
+        let hello = line(&hello, LINE).map_err(PlatformError::Execution)?;
         let worker_id = run_id.clone();
         let state = Arc::new(Mutex::new(State {
             status: Status::Starting,
@@ -159,7 +208,8 @@ impl Platform {
                 let _slot = slot;
                 let result = match command.spawn() {
                     Ok(mut child) => {
-                        let result = exchange(&mut child, &worker_id, &shared, &stopping, hello);
+                        let result =
+                            exchange(&mut child, &worker_id, &shared, &stopping, hello, version);
                         let cleanup = reap(&mut child);
                         match (result, cleanup) {
                             (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}")),
@@ -176,6 +226,7 @@ impl Platform {
             .map_err(|e| PlatformError::Execution(e.to_string()))?;
         Ok(LiveRun {
             id: run_id,
+            window_input: input,
             state,
             stop,
             worker: Some(worker),
@@ -261,24 +312,137 @@ impl LiveRun {
                 "invalid live feature metrics".into(),
             ));
         }
+        if self.window_input.is_some() {
+            return Err(PlatformError::Execution("features require IPC 1".into()));
+        }
+        let metrics: Vec<_> = frame
+            .metrics
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "channel_id": m.channel_id, "band": m.band,
+                    "low_hz": m.low_hz, "high_hz": m.high_hz, "value": m.value, "unit":"ratio"
+                })
+            })
+            .collect();
+        self.enqueue(
+            frame.frame,
+            frame.time_ns,
+            gaps,
+            serde_json::json!({
+                "type":"features", "frame_id":frame.frame,
+                "signal_time_ns":frame.time_ns, "metrics":metrics
+            }),
+            LINE,
+        )
+    }
+
+    pub fn submit_window(&self, window: WindowFrame, gaps: Discontinuity) -> Result<()> {
+        let input = self
+            .window_input
+            .as_ref()
+            .ok_or_else(|| PlatformError::Execution("windows require IPC 2".into()))?;
+        let invalid = || PlatformError::Execution("invalid signal window".into());
+        if window.frame > MAX_INTEGER
+            || window.start_ns > window.end_ns
+            || window.end_ns > MAX_INTEGER
+            || gaps.bridge_dropped_blocks > MAX_INTEGER
+        {
+            return Err(invalid());
+        }
+        let channels = &input.request.channel_ids;
+        let mut body = serde_json::json!({
+            "frame_id":window.frame, "start_ns":window.start_ns, "end_ns":window.end_ns
+        });
+        let limit = match window.data {
+            WindowData::Signal {
+                segment_ids,
+                raw,
+                filtered,
+            } => {
+                if segment_ids.len() != channels.len()
+                    || segment_ids.iter().any(|&id| id > MAX_INTEGER)
+                {
+                    return Err(invalid());
+                }
+                body["type"] = "signal_window".into();
+                body["segment_ids"] = serde_json::json!(segment_ids);
+                for (key, stream, values) in [
+                    ("raw", SignalStream::Raw, raw),
+                    ("filtered", SignalStream::Filtered, filtered),
+                ] {
+                    if input.request.streams.contains(&stream) != values.is_some() {
+                        return Err(invalid());
+                    }
+                    if let Some(values) = values {
+                        if values.len() != channels.len()
+                            || values.iter().any(|row| {
+                                row.len() != input.window_samples
+                                    || row.iter().any(|n| !n.is_finite())
+                            })
+                        {
+                            return Err(invalid());
+                        }
+                        body[key] = serde_json::json!(values);
+                    }
+                }
+                128 * 1024
+            }
+            WindowData::Rejected(issues) => {
+                if issues.is_empty()
+                    || issues
+                        .iter()
+                        .any(|issue| !channels.contains(&issue.channel_id))
+                {
+                    return Err(invalid());
+                }
+                body["type"] = "window_rejected".into();
+                body["issues"] = serde_json::json!(issues);
+                LINE
+            }
+        };
+        self.enqueue(window.frame, window.end_ns, gaps, body, limit)
+    }
+
+    fn enqueue(
+        &self,
+        frame: u64,
+        time_ns: u64,
+        gaps: Discontinuity,
+        body: serde_json::Value,
+        limit: usize,
+    ) -> Result<()> {
         let mut state = self.state.lock().expect("live process invariant");
-        if state.status != Status::Ready || self.stop.load(Ordering::Acquire) {
+        if (state.status != Status::Ready
+            && !(self.window_input.is_some() && state.status == Status::Starting))
+            || self.stop.load(Ordering::Acquire)
+        {
             return Err(PlatformError::Execution("live panel is not ready".into()));
         }
         if state
             .last
-            .is_some_and(|(n, time)| frame.frame <= n || frame.time_ns < time)
+            .is_some_and(|(n, time)| frame <= n || time_ns < time)
         {
             return Err(PlatformError::Execution(
                 "live frame number or signal time went backwards".into(),
             ));
         }
-        state.last = Some((frame.frame, frame.time_ns));
+        if let Some((previous, _)) = state.last.filter(|_| self.window_input.is_some()) {
+            // Completely empty windows over long gaps are coalesced on the same grid.
+            state.dropped += frame - previous - 1;
+        }
+        state.last = Some((frame, time_ns));
         if state.queue.len() == QUEUE {
             state.queue.pop_front();
             state.dropped += 1;
         }
-        state.queue.push_back((frame, gaps.bridge_dropped_blocks));
+        state.queue.push_back(QueuedFrame {
+            frame,
+            time_ns,
+            bridge_dropped: gaps.bridge_dropped_blocks,
+            body,
+            limit,
+        });
         Ok(())
     }
 
@@ -324,10 +488,10 @@ enum Reply {
     },
 }
 
-fn line(message: &impl Serialize) -> std::result::Result<Vec<u8>, String> {
+fn line(message: &impl Serialize, limit: usize) -> std::result::Result<Vec<u8>, String> {
     let mut bytes = serde_json::to_vec(message).map_err(|error| error.to_string())?;
-    if bytes.len() >= LINE {
-        return Err("NDJSON line exceeds 16384 bytes".into());
+    if bytes.len() >= limit {
+        return Err(format!("NDJSON line exceeds {limit} bytes"));
     }
     bytes.push(b'\n');
     Ok(bytes)
@@ -367,6 +531,7 @@ fn exchange(
     state: &Mutex<State>,
     stop: &AtomicBool,
     hello: Vec<u8>,
+    expected_version: u32,
 ) -> std::result::Result<(), String> {
     let mut stdin = child.stdin.take().expect("live process invariant");
     let mut stdout = child.stdout.take().expect("live process invariant");
@@ -421,7 +586,7 @@ fn exchange(
         if pending.is_none() {
             if stopping.is_some() && !sent_stop {
                 pending = Some(WriteLine::new(
-                    line(&serde_json::json!({"type":"stop", "run_id":id}))?,
+                    line(&serde_json::json!({"type":"stop", "run_id":id}), LINE)?,
                     None,
                 ));
                 sent_stop = true;
@@ -430,18 +595,15 @@ fn exchange(
                 && last_write.is_none_or(|at| now >= at + UPDATE_PERIOD)
             {
                 let mut shared = state.lock().expect("live state");
-                if let Some((frame, drops)) = shared.queue.pop_front() {
-                    let metrics: Vec<_> = frame.metrics.iter().map(|m| serde_json::json!({
-                        "channel_id": m.channel_id, "band": m.band,
-                        "low_hz": m.low_hz, "high_hz": m.high_hz, "value": m.value, "unit":"ratio"
-                    })).collect();
+                if let Some(mut item) = shared.queue.pop_front() {
+                    let dropped = shared.dropped;
+                    drop(shared);
+                    item.body["run_id"] = serde_json::json!(id);
+                    item.body["bridge_dropped_blocks"] = item.bridge_dropped.into();
+                    item.body["plugin_dropped_frames"] = dropped.into();
                     pending = Some(WriteLine::new(
-                        line(&serde_json::json!({
-                            "type":"features", "run_id":id, "frame_id":frame.frame,
-                            "signal_time_ns":frame.time_ns, "metrics":metrics,
-                            "bridge_dropped_blocks":drops, "plugin_dropped_frames":shared.dropped,
-                        }))?,
-                        Some((frame.frame, frame.time_ns)),
+                        line(&item.body, item.limit)?,
+                        Some((item.frame, item.time_ns)),
                     ));
                 }
             }
@@ -506,7 +668,7 @@ fn exchange(
                                     );
                                 }
                                 if !accepted
-                                    || version.as_u64() != Some(u64::from(PROTOCOL_VERSION))
+                                    || version.as_u64() != Some(u64::from(expected_version))
                                     || !reason_code.is_null()
                                 {
                                     return Err("invalid ready fields".into());
@@ -558,11 +720,7 @@ fn exchange(
                                 {
                                     shared.final_panel = Some(panel.clone());
                                 }
-                                shared.latest_panel = Some(panel.clone());
-                                if last_publish.is_none_or(|at| at + UPDATE_PERIOD <= received_at) {
-                                    last_publish = Some(received_at);
-                                    shared.panel = Some(panel);
-                                }
+                                shared.latest_panel = Some(panel);
                             }
                             _ => {
                                 return Err(
@@ -580,6 +738,16 @@ fn exchange(
                 }
             }
             None => {}
+        }
+        let publish_at = Instant::now();
+        if stopping.is_none() && last_publish.is_none_or(|at| at + UPDATE_PERIOD <= publish_at) {
+            let mut shared = state.lock().expect("live state");
+            if shared.latest_panel.as_ref().map(|panel| panel.frame)
+                != shared.panel.as_ref().map(|panel| panel.frame)
+            {
+                shared.panel = shared.latest_panel.clone();
+                last_publish = Some(publish_at);
+            }
         }
         if let Some((exit_at, clean, code)) = exited {
             if matches!(output, None | Some(0)) || now.duration_since(exit_at) >= GRACE {
@@ -659,4 +827,17 @@ fn reap(child: &mut Child) -> std::result::Result<(), String> {
         thread::sleep(TICK);
     }
     Err("live process did not exit after SIGKILL".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn line_limit_includes_line_feed() {
+        for limit in [LINE, 128 * 1024] {
+            let at_limit = "x".repeat(limit - 3);
+            assert_eq!(line(&at_limit, limit).expect("exact limit").len(), limit);
+            assert!(line(&(at_limit + "x"), limit).is_err());
+        }
+    }
 }
