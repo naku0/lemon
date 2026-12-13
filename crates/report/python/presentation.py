@@ -6,6 +6,10 @@ import math
 import re
 from pathlib import Path
 
+# The headless runner sets MPLBACKEND=Agg. Embed plots in notebook outputs too.
+if "get_ipython" in globals() and get_ipython() is not None:
+    get_ipython().run_line_magic("matplotlib", "inline")
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -123,6 +127,24 @@ BAND_COLORS = {
     "Gamma": "#D55E00",
 }
 
+def _save_report_figure(fig, filename):
+    path = FIGURES / filename
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    display(fig)
+    plt.close(fig)
+    return path
+
+
+def _band_color(name, index=0):
+    if name in BAND_COLORS:
+        return BAND_COLORS[name]
+    for part in name.split("/"):
+        if part in BAND_COLORS:
+            return BAND_COLORS[part]
+    fallback = ["#0072B2", "#6F4EAF", "#009E73", "#E69F00", "#D55E00"]
+    return fallback[index % len(fallback)]
+
+
 # %% LEMON CELL: LOAD_DATA
 def _read_csv(name, **kwargs):
     """Read one AnalysisBundle table and reject oversized text fields."""
@@ -154,7 +176,7 @@ def _envelope_frame(values, column):
                  "envelope_edge": "max", "is_aggregated": True},
             ]
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["timestamp_ns", "time_seconds", "sequence", "channel", column, "envelope_edge", "is_aggregated"])
 
 
 def _dataset_band_power():
@@ -189,13 +211,31 @@ def _dataset_events():
         rows.append({"timestamp_ns": int(float(first) * 1e9), "time_seconds": float(first),
                      "interval_end_seconds": float(last), "channel": channel,
                      "kind": kind, "count": int(count), "severity": "", "details": ""})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["timestamp_ns", "time_seconds", "interval_end_seconds",
+                                       "channel", "kind", "count", "severity", "details"])
+
+
+def _markers(events, experiment):
+    rows = []
+    for event in events.itertuples():
+        kind = str(event.kind).removeprefix("Source/")
+        if kind.endswith("Marker") or kind.startswith(("Experiment", "Trial", "Preparation",
+                                                       "Baseline", "Cue", "Task", "Rest")):
+            rows.append((event.timestamp_ns, kind, event.details))
+    for event in experiment.get("events") or []:
+        if isinstance(event, dict) and "timestamp_ns" in event:
+            rows.append((event["timestamp_ns"], event.get("kind", "Marker"), event.get("text", "")))
+    frame = pd.DataFrame(rows, columns=["timestamp_ns", "kind", "text"])
+    frame["timestamp_ns"] = pd.to_numeric(frame["timestamp_ns"], errors="coerce")
+    frame["time_seconds"] = frame["timestamp_ns"] / 1e9
+    return frame.dropna(subset=["timestamp_ns"]).drop_duplicates().sort_values("timestamp_ns").reset_index(drop=True)
 
 
 def load_analysis_data():
     """Load stored analysis tables into stable public DataFrame variables."""
     global signal_df, raw_df, filtered_df, raw_by_channel, filtered_by_channel
     global psd_df, band_power_df, quality_events_df, warnings, DATA_GRANULARITY
+    global raw, filtered, processed, psd, band_power, quality, markers, metadata, excluded_windows
     if FULL_SAMPLE_DATA:
         signal_df = _read_csv("processed.csv").rename(
             columns={"raw": "raw_value", "filtered": "filtered_value"}
@@ -221,13 +261,27 @@ def load_analysis_data():
         psd_df = _read_csv("spectrum.csv")
         band_power_df = _read_csv("band-power.csv")
         band_power_df["time_seconds"] = pd.to_numeric(band_power_df["window_end_ns"]) / 1e9
-        quality_events_df = _read_csv("quality-events.csv")
+        quality_events_df = _read_csv("quality-events.csv", keep_default_na=False)
         quality_events_df["time_seconds"] = pd.to_numeric(quality_events_df["timestamp_ns"]) / 1e9
+        source_events = quality_events_df
+        experiment = load_json(ROOT / "experiment.json") if (ROOT / "experiment.json").is_file() else {}
+        excluded_windows = _read_csv("excluded-windows.csv") if (ROOT / "excluded-windows.csv").is_file() else pd.DataFrame()
     else:
-        psd_df = pd.DataFrame(REPORT_DATASET["psd"])
+        source_events = pd.DataFrame(REPORT_DATASET.get("source_events", []))
+        experiment = REPORT_DATASET.get("experiment")
+        excluded_windows = pd.DataFrame(REPORT_DATASET.get("excluded_windows", []))
+        for column in ["segment_id", "window_index", "window_start_ns", "window_end_ns"]:
+            if column in excluded_windows:
+                excluded_windows[column] = pd.to_numeric(excluded_windows[column])
+        psd_df = pd.DataFrame(REPORT_DATASET["psd"], columns=["channel", "frequency_hz", "raw_psd", "filtered_psd"])
         band_power_df = _dataset_band_power()
         quality_events_df = _dataset_events()
     warnings = warning_messages()
+    raw, filtered, processed = raw_df, filtered_df, signal_df
+    psd, band_power, quality = psd_df, band_power_df, quality_events_df
+    experiment = experiment if isinstance(experiment, dict) else {}
+    markers = _markers(source_events, experiment)
+    metadata = {"manifest": manifest, "summary": summary, "experiment": experiment, "warnings": warnings}
 
 
 if __name__ == "__main__" or "get_ipython" in globals():
@@ -236,12 +290,17 @@ if __name__ == "__main__" or "get_ipython" in globals():
 # %% LEMON CELL: AVAILABLE_DATASETS
 dataset_catalog = pd.DataFrame(
     [
-        ("raw_df", "Raw signal", len(raw_df), ", ".join(raw_df.columns)),
-        ("filtered_df", "Filtered signal", len(filtered_df), ", ".join(filtered_df.columns)),
-        ("signal_df", "Raw and filtered signal", len(signal_df), ", ".join(signal_df.columns)),
-        ("psd_df", "Stored PSD bins/windows", len(psd_df), ", ".join(psd_df.columns)),
-        ("band_power_df", "Stored band-power results", len(band_power_df), ", ".join(band_power_df.columns)),
-        ("quality_events_df", "Timestamped analysis events", len(quality_events_df), ", ".join(quality_events_df.columns)),
+        (name, description, len(frame), ", ".join(frame.columns))
+        for name, description, frame in [
+            ("raw", "Raw signal", raw),
+            ("filtered", "Filtered signal", filtered),
+            ("processed", "Raw and filtered signal", processed),
+            ("psd", "Stored PSD", psd),
+            ("band_power", "Stored band power", band_power),
+            ("quality", "Analysis events", quality),
+            ("excluded_windows", "Rejected spectral windows", excluded_windows),
+            ("markers", "Recording and protocol markers", markers),
+        ]
     ],
     columns=["variable", "contents", "rows", "columns"],
 )
@@ -251,7 +310,7 @@ display(psd_df.head())
 display(band_power_df.head())
 print(f"Data granularity: {DATA_GRANULARITY}")
 print("Per-channel dictionaries: raw_by_channel, filtered_by_channel")
-print("Metadata dictionaries: manifest, summary, warnings")
+print("metadata contains manifest, summary, experiment and warnings")
 
 # %% LEMON CELL: OVERVIEW
 def _overview_table():
@@ -299,11 +358,11 @@ def _segments(data, value_column):
     data = data.sort_values(["time_seconds", "sequence"], na_position="last")
     split = data[value_column].isna()
     times = data["time_seconds"].astype(float)
-    split |= times.diff().lt(0) | times.diff().gt(2.5 / SAMPLE_RATE_HZ)
+    split |= times.diff().lt(0) | times.diff().gt(1.5 / SAMPLE_RATE_HZ)
     if "sequence" in data and data["sequence"].notna().any():
         split |= data["sequence"].diff().fillna(1).ne(1)
     if "flags" in data:
-        split |= data["flags"].fillna("").str.contains("LostSample|InvalidPacket|Disconnected", regex=True)
+        split |= data["flags"].fillna("").astype(str).str.contains("LostSample|InvalidPacket|Disconnected", regex=True)
     groups = split.cumsum()
     return [part.dropna(subset=[value_column]) for _, part in data.groupby(groups) if part[value_column].notna().any()]
 
@@ -373,14 +432,6 @@ def export_interval(data, output_path, start_seconds, end_seconds, channel=None)
     return output_path
 
 
-def _save_report_figure(fig, filename):
-    path = FIGURES / filename
-    fig.savefig(path, dpi=150, bbox_inches="tight")
-    display(fig)
-    plt.close(fig)
-    return path
-
-
 def _signal_overview(data, value_column, title, color):
     fig, axes = plt.subplots(len(AVAILABLE_CHANNELS), 1, squeeze=False,
                              figsize=(12, 3.5 * len(AVAILABLE_CHANNELS)), constrained_layout=True)
@@ -406,28 +457,12 @@ print(f"Displayed channel {CHANNEL}, interval {START_SECONDS:g}–{END_SECONDS:g
 
 # %% LEMON CELL: PSD_FUNCTIONS
 def _unique_bands():
-    grouped = {}
+    seen = set()
     for band in BAND_DEFINITIONS:
-        bounds = (float(band["low_hz"]), float(band["high_hz"]))
-        grouped.setdefault(bounds, []).append(str(band["name"]))
-    result = []
-    for (low, high), names in grouped.items():
-        if "Alpha/Mu" in names or set(names) == {"Alpha", "Mu"}:
-            label = "Alpha/Mu"
-        else:
-            label = "/".join(dict.fromkeys(names))
-        result.append({"name": label, "low_hz": low, "high_hz": high})
-    return result
-
-
-def _band_color(name, index=0):
-    if name in BAND_COLORS:
-        return BAND_COLORS[name]
-    for part in name.split("/"):
-        if part in BAND_COLORS:
-            return BAND_COLORS[part]
-    fallback = ["#0072B2", "#6F4EAF", "#009E73", "#E69F00", "#D55E00"]
-    return fallback[index % len(fallback)]
+        key = (band["name"], band["low_hz"], band["high_hz"])
+        if key not in seen:
+            seen.add(key)
+            yield band
 
 
 def _plot_psd_on_axis(ax, channel, min_hz, max_hz):
@@ -444,7 +479,9 @@ def _plot_psd_on_axis(ax, channel, min_hz, max_hz):
     for index, band in enumerate(_unique_bands()):
         low, high = max(min_hz, band["low_hz"]), min(max_hz, band["high_hz"])
         if low < high:
-            ax.axvspan(low, high, alpha=0.14, color=_band_color(band["name"], index), label=band["name"])
+            name = band["name"]
+            ax.axvspan(low, high, alpha=0.25, color=_band_color(name, index),
+                       hatch="///" if name == "Mu" else None, label=name)
     handles, labels = ax.get_legend_handles_labels()
     unique = dict(zip(labels, handles))
     if unique:
@@ -498,14 +535,18 @@ def plot_band_power(channel, metric="relative", band=None):
         if values.empty:
             continue
         if REPORT_DATASET is None:
-            gap_tolerance = 2.5 * float(manifest["spectral_config"]["hop_samples"]) / SAMPLE_RATE_HZ
+            gap_tolerance = 1.5 * float(manifest["spectral_config"]["hop_samples"]) / SAMPLE_RATE_HZ
         else:
-            gap_tolerance = 1.5 * (RECORDING_END_SECONDS - RECORDING_START_SECONDS) / max(1, int(REPORT_DATASET["bins"]))
+            bin_width = (RECORDING_END_SECONDS - RECORDING_START_SECONDS) / max(1, int(REPORT_DATASET["bins"]))
+            hop = manifest.get("spectral_config", {}).get("hop_samples", 0) / SAMPLE_RATE_HZ
+            gap_tolerance = max(1.5 * bin_width, hop + bin_width)
         groups = values["time_seconds"].diff().gt(gap_tolerance).cumsum()
         first = True
         for _, segment in values.groupby(groups):
             ax.plot(segment["time_seconds"], segment[column], color=_band_color(name, index),
-                    linewidth=1.0, label=name if first else None)
+                    linestyle="--" if name == "Mu" else "-", linewidth=1.0,
+                    marker="." if segment["time_seconds"].nunique() == 1 else None,
+                    label=name if first else None)
             first = False
         plotted = True
     if plotted:
@@ -549,6 +590,12 @@ def _quality_is_reliable():
 
 
 def _display_quality_distribution(reported):
+    if reported.empty or not reported["count"].sum():
+        print("No channel quality counts were stored in summary.json.")
+        return None
+    if reported.loc[reported["count"] > 0, "quality"].eq("Unknown").all():
+        print("All recorded quality labels are Unknown. No quality comparison is available.")
+        return None
     reliable = _quality_is_reliable()
     shown = reported.copy()
     if not reliable:
@@ -600,7 +647,19 @@ normalization = str(manifest.get("time_normalization", ""))
 if "actual lost count unknown" in normalization.lower() or "not hardware-synchronized" in normalization.lower():
     print("Continuity limitation: continuity and cross-channel synchronization cannot be established reliably from this source. No empty continuity plot is drawn.")
 else:
-    print(f"Continuous segments reported by analysis: {summary.get('continuous_segment_count', 'unknown')}")
+    segments = quality[quality["kind"] == "SegmentStart"]
+    if segments.empty:
+        print("No SegmentStart events were stored. Segment boundaries are unavailable.")
+    else:
+        print("Continuous segment starts by channel (seconds):")
+        display(segments[["channel", "time_seconds"]].head(20))
+if excluded_windows.empty:
+    print("No excluded spectral windows are listed in this bundle.")
+else:
+    print(f"Excluded spectral windows: {len(excluded_windows)}. Counts by channel and reason:")
+    display(excluded_windows.groupby(["channel", "reason_codes"]).size().rename("windows").reset_index())
+if psd.empty and band_power.empty:
+    print("No spectral results were stored. See the window exclusions and warnings above.")
 
 # %% LEMON CELL: PROCESSING
 processing_rows = {
@@ -625,6 +684,25 @@ warnings = warning_messages()
 for warning in warnings:
     print("WARNING:", warning)
 
+# %% LEMON CELL: MARKERS
+experiment = metadata["experiment"]
+if experiment:
+    print("Protocol:", experiment.get("protocol"), "Status:", experiment.get("status"))
+    print("Timestamp basis:", experiment.get("marker_timestamp_basis", "unspecified"))
+    if experiment.get("resolved_plan"):
+        display(pd.DataFrame(experiment["resolved_plan"]).head(20))
+else:
+    print("No experiment protocol was supplied in this bundle.")
+if markers.empty:
+    print("No timestamped markers were stored.")
+else:
+    display(markers.head(20))
+    marker_figure, marker_axis = plt.subplots(figsize=(12, 4), constrained_layout=True)
+    marker_axis.scatter(markers["time_seconds"], markers["kind"], color="#6F4EAF", marker="|", s=100)
+    marker_axis.set(title="Recording and protocol markers", xlabel="Time, s", ylabel="Event")
+    marker_axis.grid(axis="x", alpha=0.25)
+    _save_report_figure(marker_figure, "markers.png")
+
 # %% LEMON CELL: FURTHER_SELECT
 fragment = select_interval(
     filtered_df,
@@ -640,10 +718,7 @@ fragment.head()
 
 # %% LEMON CELL: FURTHER_CUSTOM
 fig, ax = plt.subplots(figsize=(12, 4), constrained_layout=True)
-if fragment.empty:
-    ax.text(0.5, 0.5, "No data in the selected interval", ha="center", va="center", transform=ax.transAxes)
-else:
-    ax.plot(fragment["time_seconds"], fragment["filtered_value"], color="#0072B2")
+_plot_on_axis(ax, fragment, CHANNEL, "filtered_value", "Filtered", "#0072B2")
 ax.set_title("Custom signal fragment")
 ax.set_xlabel("Time, s")
 ax.set_ylabel(SIGNAL_UNITS)
@@ -651,14 +726,7 @@ ax.grid(alpha=0.25)
 plt.show()
 
 # %% LEMON CELL: FURTHER_COMPARE
-raw_fragment = select_interval(raw_df, START_SECONDS, END_SECONDS, CHANNEL)
-filtered_fragment = select_interval(filtered_df, START_SECONDS, END_SECONDS, CHANNEL)
-fig, ax = plt.subplots(figsize=(12, 4), constrained_layout=True)
-ax.plot(raw_fragment["time_seconds"], raw_fragment["raw_value"], color="#6B7280", alpha=0.65, label="Raw")
-ax.plot(filtered_fragment["time_seconds"], filtered_fragment["filtered_value"], color="#0072B2", label="Filtered")
-ax.set(title=f"Raw versus filtered — {CHANNEL}", xlabel="Time, s", ylabel=SIGNAL_UNITS)
-ax.grid(alpha=0.25)
-ax.legend()
+fig, ax = plot_raw_filtered(CHANNEL, START_SECONDS, END_SECONDS)
 plt.show()
 
 # %% LEMON CELL: FURTHER_EXPORT

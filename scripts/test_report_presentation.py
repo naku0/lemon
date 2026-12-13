@@ -54,10 +54,6 @@ class PresentationFunctions(unittest.TestCase):
             {"name": "Mu", "low_hz": 8.0, "high_hz": 13.0},
             {"name": "Theta", "low_hz": 4.0, "high_hz": 8.0},
         ]
-        presentation["BAND_COLORS"] = {
-            "Alpha/Mu": "#009E73",
-            "Theta": "#6F4EAF",
-        }
 
     def test_select_interval_returns_copy_and_export_is_explicit(self):
         frame = pd.DataFrame({
@@ -73,14 +69,19 @@ class PresentationFunctions(unittest.TestCase):
             path = presentation["export_interval"](frame, Path(directory) / "part.csv", 0.0, 1.0, "A0")
             self.assertTrue(path.is_file())
 
-    def test_equal_alpha_mu_bounds_are_one_colored_region(self):
-        bands = presentation["_unique_bands"]()
-        self.assertEqual(len(bands), 2)
-        self.assertEqual([band["name"] for band in bands].count("Alpha/Mu"), 1)
-        self.assertNotEqual(
-            presentation["_band_color"]("Theta"),
-            presentation["_band_color"]("Alpha/Mu"),
-        )
+    def test_equal_alpha_mu_bounds_keep_separate_labels_and_colors(self):
+        names = [band["name"] for band in presentation["_unique_bands"]()]
+        self.assertEqual(names, ["Alpha", "Mu", "Theta"])
+        colors = {presentation["_band_color"](name) for name in ("Alpha", "Beta", "Mu")}
+        self.assertEqual(len(colors), 3)
+
+    def test_missing_quality_has_an_explanation(self):
+        import contextlib
+        import io
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertIsNone(presentation["_display_quality_distribution"](pd.DataFrame()))
+        self.assertIn("No channel quality counts", output.getvalue())
 
     def test_signal_plot_splits_a_gap(self):
         frame = pd.DataFrame({
@@ -108,6 +109,18 @@ class PresentationFunctions(unittest.TestCase):
         })
         fig, ax = presentation["plot_band_power"]("A0", "relative")
         self.assertEqual(len(ax.lines), 2)
+        presentation["plt"].close(fig)
+
+    def test_colab_band_power_respects_window_hop(self):
+        presentation["REPORT_DATASET"] = {"bins": 1200}
+        presentation["manifest"] = {"spectral_config": {"hop_samples": 2}}
+        presentation["band_power_df"] = pd.DataFrame({
+            "channel": ["A0"] * 3, "band": ["Mu"] * 3,
+            "time_seconds": [0.1, 0.3, 0.9], "relative": [0.1, 0.2, 0.3],
+        })
+        fig, ax = presentation["plot_band_power"]("A0")
+        self.assertEqual(len(ax.lines), 2)
+        self.assertEqual(ax.lines[1].get_marker(), ".")
         presentation["plt"].close(fig)
 
     def test_one_sample_quality_is_displayed_as_unreliable(self):

@@ -39,6 +39,14 @@ with tempfile.TemporaryDirectory(prefix='lemon-report-кириллица-') as t
     original = source.read_bytes()
     analysis = tmp / 'analysis'
     subprocess.run([BINARY,'analyze',source,'--output',analysis],cwd=ROOT,check=True,capture_output=True)
+    # Add a manual marker and a protocol event also present in the sidecar.
+    with (analysis/'quality-events.csv').open('a') as events:
+        events.write('1000000001,,Source/Marker,info,start\n2000000000,,Source/Cue,info,left\n')
+    experiment = {"protocol": {"id": "test"}, "events": [
+        {"timestamp_ns": 2000000000, "kind": "Cue", "text": "left"}]}
+    (analysis/'experiment.json').write_text(json.dumps(experiment))
+    assert 'LostSample' in (analysis/'quality-events.csv').read_text()
+    assert len((analysis/'excluded-windows.csv').read_text().splitlines()) > 1
     before = fingerprints(analysis)
     report = tmp / 'отчёт с пробелом'
     subprocess.run([BINARY,'report','--analysis',analysis,'--output',report,'--no-execute'],cwd=ROOT,check=True,capture_output=True)
@@ -80,6 +88,8 @@ with tempfile.TemporaryDirectory(prefix='lemon-report-кириллица-') as t
         data=json.loads((namespace['LEMON_DATA_ROOT']/'report-dataset.json').read_text())
         assert data['summary']==json.loads((analysis/'summary.json').read_text())
         assert (namespace['LEMON_DATA_ROOT']/'processed.csv').exists()==raw
+        assert data['excluded_windows'] and data['experiment'] == experiment
+        assert data['source_events'][-2]['details'] == 'start'
         assert data['raw'] and data['filtered'] and data['psd'] and data['events']
     import shutil, os
     # A deliberately large synthetic warning forces the bounded external-dataset path.
@@ -111,6 +121,21 @@ with tempfile.TemporaryDirectory(prefix='lemon-report-кириллица-') as t
     else:
         import nbformat
         nbformat.validate(nbformat.read(report/'report.ipynb',as_version=4))
+        from nbclient import NotebookClient
+        for directory, name in [(relocated, 'report.ipynb'), (tmp/'colab', 'report-colab.ipynb'),
+                                (tmp/'colab-raw', 'report-colab.ipynb')]:
+            moved = nbformat.read(directory/name, as_version=4)
+            moved.cells.append(nbformat.v4.new_code_cell("""
+assert all(isinstance(table, pd.DataFrame) for table in
+           (raw, filtered, processed, psd, band_power, quality, markers, excluded_windows))
+assert metadata["experiment"]["protocol"]["id"] == "test"
+assert markers.timestamp_ns.tolist() == [1000000001, 2000000000]
+assert markers.text.tolist() == ["start", "left"]
+assert not excluded_windows.empty and not psd.empty and not band_power.empty
+assert len(processed.channel.unique()) == 2
+"""))
+            NotebookClient(moved, kernel_name="python3", timeout=180).execute(cwd=str(directory))
+            assert (directory/'figures/markers.png').is_file()
         executed = tmp/'executed'
         subprocess.run([BINARY,'report','--analysis',analysis,'--output',executed,'--execute','--python',sys.executable],cwd=ROOT,check=True,timeout=1800)
         nb=nbformat.read(executed/'report.ipynb',as_version=4); nbformat.validate(nb)
@@ -119,7 +144,10 @@ with tempfile.TemporaryDirectory(prefix='lemon-report-кириллица-') as t
                 assert cell.execution_count is not None
                 assert all(o.output_type!='error' for o in cell.outputs)
         figures={path.name for path in (executed/'figures').glob('*.png')}
-        assert {'raw-overview.png','filtered-overview.png','raw-filtered-comparison.png','spectrum.png','quality-distribution.png'} <= figures
+        assert {'raw-overview.png','filtered-overview.png','raw-filtered-comparison.png','spectrum.png','quality-distribution.png','markers.png'} <= figures
+        images = [output for cell in nb.cells for output in cell.get("outputs", [])
+                  if "image/png" in output.get("data", {})]
+        assert len(images) >= len(figures), "figures must also be visible in the executed notebook"
         assert len([name for name in figures if name.startswith('band-power-')]) == 6
         namespace_code='\n'.join(''.join(cell.source) for cell in nb.cells if cell.cell_type=='code')
         for name in ['raw_df','filtered_df','signal_df','psd_df','band_power_df','quality_events_df','select_interval','plot_signal']:
