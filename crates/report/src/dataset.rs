@@ -148,12 +148,17 @@ pub(crate) fn build(root: &Path, bins: usize) -> Result<Value, ReportError> {
     })?;
     let bands: BTreeMap<_, _> = bands.into_iter().map(|(m, v)| (m, encoded(v))).collect();
     let mut events: BTreeMap<(String, String, usize), (u64, f64, f64)> = BTreeMap::new();
+    // Keep source labels and exact timestamps outside the binned quality events.
+    let mut source_events = Vec::new();
     rows(&root.join("quality-events.csv"), |r| {
         let t = time(r, "timestamp_ns")?;
         let ch = field(r, "channel")?;
         let kind = field(r, "kind")?;
         if ch.len() > 128 || kind.len() > 128 {
             return Err("report/dataset: event label too long".into());
+        }
+        if kind.starts_with("Source/") || kind == "Marker" {
+            source_events.push(json!(r));
         }
         let entry = events
             .entry((ch.to_string(), kind.to_string(), bucket(t)))
@@ -166,12 +171,27 @@ pub(crate) fn build(root: &Path, bins: usize) -> Result<Value, ReportError> {
         }
         Ok(())
     })?;
+    let mut excluded = Vec::new();
+    let path = root.join("excluded-windows.csv");
+    if path.is_file() {
+        rows(&path, |row| {
+            excluded.push(json!(row));
+            Ok(())
+        })?;
+    }
+    let path = root.join("experiment.json");
+    let experiment: Value = if path.is_file() {
+        serde_json::from_reader(File::open(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?
+    } else {
+        Value::Null
+    };
     let events: Vec<_> = events
         .into_iter()
         .map(|((ch, kind, b), (count, first, last))| json!([ch, kind, b, count, first, last]))
         .collect();
     Ok(
-        json!({"report_dataset_version":1,"purpose":"Visualization only; not full sample-level data", "manifest":manifest,"summary":summary,"start":start,"end":end,"bins":bins,"raw":encoded(raw),"filtered":encoded(filtered),"psd":psd,"bands":bands,"band_names":names,"events":events}),
+        json!({"report_dataset_version":1,"purpose":"Visualization only; not full sample-level data", "manifest":manifest,"summary":summary,"start":start,"end":end,"bins":bins,"raw":encoded(raw),"filtered":encoded(filtered),"psd":psd,"bands":bands,"band_names":names,"events":events,"source_events":source_events,"excluded_windows":excluded,"experiment":experiment}),
     )
 }
 
