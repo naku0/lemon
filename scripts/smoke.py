@@ -111,9 +111,13 @@ def tui_run(config, exit_key, record):
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
     prefs = config.parent / "settings.json"
+    plugin_home = config.parent / "smoke-plugin-home"
+    plugin_home.mkdir(exist_ok=True)
     proc = subprocess.Popen(["/bin/sh", "-c", '"$1" demo --config "$2" --settings "$3"; rc=$?; printf "\\nAPP_EXIT=%s\\n" "$rc"; read answer; exit "$rc"', "lemon-smoke", str(BIN), str(config), str(prefs)], stdin=slave,
                             stdout=slave, stderr=slave, preexec_fn=setup_terminal,
-                            env={**ENV, "TERM": "xterm-256color"})
+                            env={**ENV, "TERM": "xterm-256color",
+                                 "HOME": str(plugin_home),
+                                 "XDG_DATA_HOME": str(plugin_home / "data")})
     output = bytearray()
     try:
         wait_for(master, output, "Waveform")
@@ -134,7 +138,7 @@ def tui_run(config, exit_key, record):
         assert proc.poll() is None
         assert not termios.tcgetattr(slave)[3] & termios.ICANON, "closing Help must keep TUI in raw mode"
         os.write(master, b"\x1b[B\r")
-        wait_for(master, output, "Плагины · 1 из")
+        wait_for(master, output, "Плагины не зарегистрированы")
         os.write(master, b"\x1b")
         wait_for(master, output, "Общее меню")
         os.write(master, b"\x1b")
