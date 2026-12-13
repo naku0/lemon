@@ -66,6 +66,7 @@
     "outlier_step": 150.0,
     "flat_stddev": 0.01,
     "mains_ratio_limit": 0.2,
+    "reject_low_quality_windows": false,
     "sync_tolerance_ms": 4.0,
     "baseline": []
   },

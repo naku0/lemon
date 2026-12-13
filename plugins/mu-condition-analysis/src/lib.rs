@@ -594,7 +594,7 @@ mod tests {
                 },
             )
             .expect("analysis");
-            paths.push(analysis.directory);
+            paths.push(analysis.directory().to_path_buf());
         }
         for name in [
             "processed.csv",

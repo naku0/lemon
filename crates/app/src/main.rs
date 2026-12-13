@@ -16,10 +16,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tui::{settings::Settings, UiOptions};
+use tui::{settings::Settings, TerminalPresentation, UiOptions};
 
 mod config_commands;
 mod experiment_controller;
+mod interactive;
 mod logging;
 mod plugin_commands;
 mod report_support;
@@ -34,11 +35,18 @@ fn main() {
     }
 }
 fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "run")
+        && args
+            .get(2)
+            .is_none_or(|a| a.starts_with('-') && a != "--help" && a != "-h")
+    {
+        args.insert(2, "interactive".into());
+    }
     if let Some(hint) = cli::legacy_hint(&args) {
         return Err(hint.into());
     }
-    let mut cli = Cli::parse();
+    let mut cli = Cli::parse_from(args);
     cli.normalize_run();
     let experiment_request = experiment_controller::Request::from_cli(&mut cli)?;
     if matches!(
@@ -145,6 +153,31 @@ fn run() -> Result<()> {
     let settings_path = cli::settings_path(&cli)?;
     let default_config = settings_path.parent().map(|p| p.join("config.json"));
     let user_settings = Settings::load(&settings_path)?;
+    if let Some(Action::Interactive { protocols_dir }) = &cli.command {
+        if cli.headless {
+            return Err(
+                "Библиотека требует TUI; используйте run experiment --protocol … --headless".into(),
+            );
+        }
+        let resolved = cli::resolve(&cli, &environment, user_settings, default_config.as_deref())?;
+        let config_file = cli
+            .config
+            .as_deref()
+            .or(default_config.as_deref().filter(|path| path.is_file()))
+            .map_or_else(
+                || "встроенные настройки".to_string(),
+                |path| path.display().to_string(),
+            );
+        return interactive::run(
+            resolved.experiment,
+            resolved.settings,
+            settings_path,
+            protocols_dir.clone(),
+            config_file,
+            resolved.sample_rate_source,
+            resolved.sample_rate_base_hz,
+        );
+    }
     // External replay is normalized in an owned temporary directory, then uses the existing Replay.
     let mut prepared = None;
     if matches!(
@@ -224,7 +257,7 @@ fn run() -> Result<()> {
                         import: options.options(),
                     },
                 )?;
-                println!("Analysis bundle: {}", bundle.directory.display());
+                println!("Analysis bundle: {}", bundle.directory().display());
                 return Ok(());
             }
             Some(Action::Report {
@@ -453,7 +486,14 @@ fn run() -> Result<()> {
             runtime.commands.clone(),
             runtime.stop.clone(),
         )?;
-        (Some(ui), Some(worker))
+        (
+            Some(tui::ExperimentUi {
+                managed_session: false,
+                snapshot: ui.snapshot,
+                commands: ui.commands,
+            }),
+            Some(worker),
+        )
     } else {
         (None, None)
     };
@@ -579,10 +619,16 @@ fn run() -> Result<()> {
                     plugin_registry_path: plugins::default_registry_path()
                         .map_err(|e| e.to_string())?,
                     experiment: experiment_ui,
+                    presentation: cli::terminal_presentation(&cli)
+                        .unwrap_or(TerminalPresentation::Alternate),
+                    guided: None,
+                    sample_rate_source: resolved.sample_rate_source,
+                    sample_rate_base_hz: resolved.sample_rate_base_hz,
+                    return_to_home: false,
                 },
             ) {
                 Ok(updated) => {
-                    settings = updated;
+                    settings = updated.settings;
                     Ok(())
                 }
                 Err(e) => Err(e),

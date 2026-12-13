@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)]
-use analysis::{AnalysisBundle, Summary};
+use analysis::AnalysisBundle;
 use report::{render_notebook, ExecutionMode, ReportOptions};
 use serde_json::Value;
 use std::{
@@ -39,15 +39,8 @@ fn bundle() -> (PathBuf, AnalysisBundle) {
     }
     fs::write(p.join("summary.md"), "# summary\n").unwrap();
     fs::write(p.join("summary.json"), "{\"duration_seconds\":0,\"channel_count\":0,\"sample_count_by_channel\":{},\"valid_filtered_count_by_channel\":{},\"missing_count_by_channel\":{},\"lost_sample_count\":0,\"invalid_packet_count\":0,\"outlier_count\":0,\"saturation_count\":0,\"disconnection_count\":0,\"continuous_segment_count\":0,\"sample_rate_hz\":1,\"sample_rate_source\":\"test\",\"channels\":{},\"warnings\":[],\"dominant_band_by_channel\":{}}").unwrap();
-    let s: Summary =
-        serde_json::from_str(&fs::read_to_string(p.join("summary.json")).unwrap()).unwrap();
-    (
-        p.clone(),
-        AnalysisBundle {
-            directory: p,
-            summary: s,
-        },
-    )
+    let bundle = AnalysisBundle::open(p.clone()).expect("valid test analysis bundle");
+    (p, bundle)
 }
 #[test]
 fn generated_notebook_is_nbformat_four_and_uses_relative_paths() {

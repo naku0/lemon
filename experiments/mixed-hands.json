@@ -1,0 +1,41 @@
+{
+  "schema_version": 2,
+  "id": "motor-imagery-mixed-hands-v1",
+  "name": "Воображение сжатия правой и левой руки",
+  "description": "Представляйте движение, не выполняя его физически.",
+  "presentation_profile": "motor-imagery",
+  "preparation_seconds": 5,
+  "randomization": {
+    "mode": "seeded",
+    "seed": 20261026,
+    "avoid_immediate_repeats": true
+  },
+  "trials": [
+    {
+      "condition": "imagined-right-hand-squeeze",
+      "task": {
+        "kind": "motor-imagery",
+        "effector": "right-hand",
+        "action": "squeeze"
+      },
+      "repetitions": 15,
+      "baseline_seconds": 4,
+      "cue_seconds": 1,
+      "task_seconds": 4,
+      "rest_seconds": 5
+    },
+    {
+      "condition": "imagined-left-hand-squeeze",
+      "task": {
+        "kind": "motor-imagery",
+        "effector": "left-hand",
+        "action": "squeeze"
+      },
+      "repetitions": 15,
+      "baseline_seconds": 4,
+      "cue_seconds": 1,
+      "task_seconds": 4,
+      "rest_seconds": 5
+    }
+  ]
+}
