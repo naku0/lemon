@@ -524,33 +524,6 @@ fn coordinator_loop(
                         }
                     }
                 }
-                UiAction::ReplayInput(input) => {
-                    if let Some(run) = replay.take() {
-                        let _ = run.runtime.shutdown();
-                    }
-                    generation = generation.saturating_add(1);
-                    match start_replay(&config, input.clone(), generation) {
-                        Ok(run) => {
-                            send_event(
-                                &events,
-                                AppEvent::ReplayStarted {
-                                    run_id: generation,
-                                    path: input,
-                                },
-                                true,
-                            );
-                            replay = Some(run);
-                        }
-                        Err(message) => send_event(
-                            &events,
-                            AppEvent::OperationFailed {
-                                run_id: generation,
-                                message,
-                            },
-                            true,
-                        ),
-                    }
-                }
                 UiAction::ReplaySessionItem(index) => {
                     let input = session
                         .as_ref()
@@ -603,7 +576,6 @@ fn coordinator_loop(
                     // LaunchDashboard closes the inline TUI and is handled by
                     // the outer presentation coordinator, never this worker.
                 }
-                UiAction::OpenPlugins | UiAction::OpenSettings => {}
                 UiAction::Exit => break,
             },
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

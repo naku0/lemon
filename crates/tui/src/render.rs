@@ -705,7 +705,7 @@ fn guided_screen(f: &mut Frame, area: Rect, v: &View) {
         super::GuidedPage::Home => {
             "[↑/↓] Выбрать  [Enter] Открыть  [M] Общее меню  [?] Помощь  [Q] Выйти"
         }
-        super::GuidedPage::Program => "[Tab] Область  [Enter] Добавить  [Delete] Удалить  [Ctrl+↑/↓] Порядок (PgUp/PgDn — алиасы)  [→] К сохранению  [Esc] Назад",
+        super::GuidedPage::Program => "[Tab] Область  [Enter] Добавить/продолжить  [Delete] Удалить  [Ctrl+↑/↓] Порядок (PgUp/PgDn — алиасы)  [Esc] Назад",
         super::GuidedPage::Saving => "[F] Выбрать папку  [N] Имя сессии  [Enter] Проверить и продолжить  [←] Назад",
         super::GuidedPage::FolderPicker => "[↑/↓] Выбрать  [Enter] Открыть  [Backspace] Вверх  [P] Ввести путь  [C] Создать  [S] Выбрать  [Esc] Назад",
         super::GuidedPage::Preflight => match g.preflight.as_ref().map(|snapshot| snapshot.readiness) {

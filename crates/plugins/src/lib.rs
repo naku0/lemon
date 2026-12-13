@@ -192,9 +192,6 @@ impl Platform {
             registry,
         })
     }
-    pub fn registry_path(&self) -> &Path {
-        &self.registry_path
-    }
     pub fn add(&mut self, directory: impl AsRef<Path>) -> Result<PluginInfo> {
         let directory = canonical_directory(directory.as_ref())?;
         let manifest = validate_plugin_directory(&directory)?;

@@ -13,7 +13,7 @@ use crossterm::{
     cursor,
     event::{self, Event as TerminalEvent, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 pub use experiment_library::Selection;
 use history::BandHistory;
@@ -90,14 +90,11 @@ pub enum UiAction {
     CancelExperiment,
     ContinueQueue,
     FinishSession,
-    ReplayInput(PathBuf),
     AnalyzeInput { input: PathBuf, output: PathBuf },
     ReplaySessionItem(usize),
     AnalyzeSessionItem(usize),
     LaunchDashboard(DashboardRequest),
     ReturnHome,
-    OpenPlugins,
-    OpenSettings,
     Exit,
 }
 
@@ -332,6 +329,9 @@ fn restore(plan: TerminalPlan) {
     }
     if plan.hide_cursor {
         let _ = execute!(io::stdout(), cursor::Show);
+    }
+    if !plan.alternate_screen {
+        let _ = execute!(io::stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0));
     }
     let _ = execute!(io::stdout(), crossterm::style::ResetColor);
 }
@@ -1136,15 +1136,7 @@ impl View {
                         .move_item(state.session_selection, state.session_selection + 1);
                     state.session_selection += 1;
                 }
-                KeyCode::Right => {
-                    if state.queue.is_empty() {
-                        state.message = "Добавьте хотя бы одно задание, чтобы продолжить.".into();
-                    } else {
-                        state.page = GuidedPage::Saving;
-                        state.message.clear();
-                    }
-                }
-                KeyCode::Esc | KeyCode::Left => state.page = GuidedPage::Home,
+                KeyCode::Esc => state.page = GuidedPage::Home,
                 KeyCode::Char('?') => {
                     state.message = "Библиотека: Enter добавляет задание. В этой сессии: Enter продолжает; Ctrl+↑/↓ или [/] меняют порядок; Backspace/X удаляет.".into();
                 }
@@ -2761,7 +2753,7 @@ mod tests {
     }
 
     #[test]
-    fn program_keyboard_contract_uses_enter_and_compact_fallbacks() {
+    fn program_keyboard_contract_uses_enter_without_horizontal_arrows() {
         let mut view = guided_view();
         {
             let state = view.guided.as_mut().expect("guided state");
@@ -2771,6 +2763,13 @@ mod tests {
         view.guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         view.guided_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(view.guided.as_ref().expect("guided state").queue.len(), 2);
+        for key in [KeyCode::Left, KeyCode::Right] {
+            view.guided_key(KeyEvent::new(key, KeyModifiers::NONE));
+            assert_eq!(
+                view.guided.as_ref().expect("guided state").page,
+                GuidedPage::Program
+            );
+        }
 
         view.guided_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(
