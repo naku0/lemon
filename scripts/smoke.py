@@ -230,9 +230,6 @@ def main():
         tmp = Path(tmp)
         config = json.loads((ROOT / "examples/synthetic.json").read_text())
         config["recording_dir"] = str(tmp / "recordings")
-        # This smoke checks TUI spectrum rendering; low-quality rejection has
-        # dedicated Rust tests and would intentionally suppress this noisy demo PSD.
-        config["processing"]["reject_low_quality_windows"] = False
         path = tmp / "config.json"
         path.write_text(json.dumps(config))
         output = tui_run(path, b"q", True)
