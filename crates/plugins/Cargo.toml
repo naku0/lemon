@@ -13,5 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 directories.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 analysis.workspace = true

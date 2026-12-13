@@ -240,7 +240,14 @@ pub(super) fn draw(
     if v.experiment.is_some() {
         titles.push(if compact { "8 Exp" } else { "8 Experiment" });
     }
-    let selected_tab = if v.page == 7 { 5 } else { v.page.min(4) };
+    if v.replay_panel.is_some() {
+        titles.push("6 Mu");
+    }
+    let selected_tab = if v.page == 7 || (v.page == 5 && v.replay_panel.is_some()) {
+        5
+    } else {
+        v.page.min(4)
+    };
     f.render_widget(
         Tabs::new(titles)
             .select(selected_tab)
@@ -253,14 +260,19 @@ pub(super) fn draw(
         2 => spectrum(f, parts[2], v, config, &p),
         3 => bands(f, parts[2], v, status, config, &p, compact),
         4 => recording(f, parts[2], v, status),
+        5 if v.replay_panel.is_some() => replay_mu(f, parts[2], v),
         5 => settings(f, parts[2], v, config, &p),
         6 => plugins(f, parts[2], v, &p),
         _ => experiment_view(f, parts[2], v),
     }
-    let commands = if v.page == 5 {
+    let commands = if v.page == 5 && v.replay_panel.is_some() {
+        "[K] Запустить / остановить · [Tab] Экран · [Q] Выход"
+    } else if v.page == 5 {
         "Tab Screen  Up/Down Select  Enter Edit  Left/Right Change  Space Toggle  S Save  R Reset group  ? Help  Q Quit"
     } else if v.page == 6 {
         "Tab Screen  Up/Down Select  Enter Details  A Add  Space Enable/Disable  X Remove  R Refresh  ? Help  Q Quit"
+    } else if v.replay_panel.is_some() && v.page != 7 {
+        "[6] Mu · Tab Screen  R Record  M Menu  Space Pause  Q Quit"
     } else if v.page == 7 {
         "Tab Screen  Enter Start  Space Pause/Resume timer  Esc Cancel  Q Quit"
     } else {
@@ -272,6 +284,7 @@ pub(super) fn draw(
         2 => "C Channel  Settings: linear/log PSD",
         3 => "P Absolute/Relative/Baseline  C Channel",
         4 => "Up/Down Select field  Enter Edit (before recording)",
+        5 if v.replay_panel.is_some() => "Относительная мощность диапазона DSP",
         5 => "[/] категория (PgUp/PgDn — алиасы) | Ctrl+R Сбросить всё | Параметры записи/DSP заблокированы",
         6 => "Plugins are inspected only; this screen never builds or runs plugin code",
         _ => "Protocol timing uses the recording timeline; EEG recording continues while paused",
@@ -1141,6 +1154,52 @@ fn waveform(f: &mut Frame, area: Rect, v: &View, status: &RuntimeStatus, c: &Con
         f.render_widget(chart, areas[row]);
     }
 }
+fn replay_mu(f: &mut Frame, area: Rect, v: &View) {
+    use crate::ReplayPanelState::*;
+    let Some(ui) = &v.replay_panel else { return };
+    let snapshot = ui.snapshot.lock().expect("replay panel").clone();
+    let mut body = match &snapshot.state {
+        Idle => "Модуль не запущен".into(),
+        Waiting => "Ожидание данных".into(),
+        Running => "Модуль активен".into(),
+        Stopped => "Модуль остановлен".into(),
+        Failed(reason) => format!("! Ошибка · {reason}"),
+        Finished(detail) => {
+            let suffix = if snapshot.panel.is_some() {
+                ""
+            } else {
+                " · результата нет"
+            };
+            format!(
+                "Воспроизведение завершено{suffix}{}",
+                detail
+                    .as_ref()
+                    .map_or_else(String::new, |detail| format!("\n{detail}"))
+            )
+        }
+    };
+    if let Some(panel) = snapshot.panel {
+        if matches!(snapshot.state, Failed(_)) {
+            body.push_str("\nДанные не обновляются");
+        }
+        body.push_str(&format!(
+            "\n\n{} · {}.{:03}\n",
+            panel.text,
+            clock(panel.time_ns),
+            panel.time_ns / 1_000_000 % 1000
+        ));
+    }
+    if let Some(frame) = snapshot.unknown_frame {
+        body.push_str(&format!("\nОтвет на неизвестный кадр {frame} пропущен"));
+    }
+    let gaps = snapshot.gaps;
+    body.push_str(&format!(
+        "\nПропуски записи: {} · мост: {} · модуль: {}",
+        gaps.source_lost_samples, gaps.bridge_dropped_blocks, gaps.plugin_dropped_frames
+    ));
+    para(f, area, "Mu", body, v);
+}
+
 fn spectrum(f: &mut Frame, area: Rect, v: &View, c: &Config, p: &Palette) {
     // Panel positions follow acquisition channels, never the number of ready FFTs.
     let indices: Vec<_> = (0..c.source.channels).filter(|i| v.selected(*i)).collect();
@@ -2103,7 +2162,7 @@ fn overlay(f: &mut Frame, v: &View, status: &RuntimeStatus, c: &Config, p: &Pale
     let (title,text)=match overlay {
         Overlay::Details(field) => ("Setting details (read only)", format!("{}\n\n{}\n\n{}\n\nEnter / Esc: close", field.name(), field.value(&v.settings, c), field.hint())),
         Overlay::PluginDetails => ("Сведения о плагине",v.plugins.get(v.plugin_selection).map(|plugin|format!("Название: {}\nID: {}\nВерсия: {}\nAPI: {}\nСтатус: {}\nПуть: {}\nПоследняя проверка: {}\nПричина: {}\n\nКод плагина не загружался и не запускался.",plugin.manifest.as_ref().map_or(plugin.id.as_str(),|m|m.display_name.as_str()),plugin.id,plugin.manifest.as_ref().map_or("?",|m|m.version.as_str()),plugin.manifest.as_ref().map_or("?".into(),|m|m.api_version.to_string()),plugin.state,plugin.path.display(),plugins::checked_at_text(plugin.checked_at),plugin.reason.as_deref().unwrap_or("—"))).unwrap_or_else(||"Плагин не выбран".into())),
-        Overlay::Help=>("LEMON Help",format!("Lightweight EEG Monitoring Of Neuroactivity\n\nTab / 1-8: screen | R: record | M: marker | Space: pause display | Q: quit\nSettings: Up/Down select; Enter edit; Left/Right change; S save; R reset group; Ctrl+R reset all.\nPlugins: A add; Space enable/disable; X remove from registry; R refresh.\nExperiment: Enter start; Space pause/resume timer; Esc cancel with confirmation.\nCurrent screen: {}\nWaveform: G Line/Points/Envelope; V raw/filtered/both; C channel; A scale; +/- seconds.\nBands: P absolute/relative/baseline; C channel. Recording: Up/Down, Enter edit.\nSources: D disconnect.\n\nRaw: original samples. Filtered: causal high-pass, low-pass and optional notch.\nTheta, Alpha/Mu and Beta are frequency-component power estimates.\nAlpha and Mu overlap (usually 8-13 Hz); electrode placement and experimental context distinguish them. 8-13 Hz alone is NOT MuERD.\n\nGood / Acceptable / Poor / Disconnected / Unknown: heuristic quality; not a validated clinical metric.\nPause affects display only. Raw recording continues. Gaps and absent baseline are never zeros.\nThis application is NOT a medical device. Serial clocks are reconstructed from the nominal rate; hardware timing is not verified.\n\nEsc closes Help; it does not exit LEMON.",["Sources","Waveform","Spectrum","Bands","Recording","Settings","Plugins","Experiment"][v.page])),
+        Overlay::Help=>("LEMON Help",format!("Lightweight EEG Monitoring Of Neuroactivity\n\nTab / 1-8: screen | R: record | M: marker | Space: pause display | Q: quit\nSettings: Up/Down select; Enter edit; Left/Right change; S save; R reset group; Ctrl+R reset all.\nPlugins: A add; Space enable/disable; X remove from registry; R refresh.\nExperiment: Enter start; Space pause/resume timer; Esc cancel with confirmation.\nCurrent screen: {}\nWaveform: G Line/Points/Envelope; V raw/filtered/both; C channel; A scale; +/- seconds.\nBands: P absolute/relative/baseline; C channel. Recording: Up/Down, Enter edit.\nSources: D disconnect.\n\nRaw: original samples. Filtered: causal high-pass, low-pass and optional notch.\nTheta, Alpha/Mu and Beta are frequency-component power estimates.\nAlpha and Mu overlap (usually 8-13 Hz); electrode placement and experimental context distinguish them. 8-13 Hz alone is NOT MuERD.\n\nGood / Acceptable / Poor / Disconnected / Unknown: heuristic quality; not a validated clinical metric.\nPause affects display only. Raw recording continues. Gaps and absent baseline are never zeros.\nThis application is NOT a medical device. Serial clocks are reconstructed from the nominal rate; hardware timing is not verified.\n\nEsc closes Help; it does not exit LEMON.",["Sources","Waveform","Spectrum","Bands","Recording","Mu / Settings","Plugins","Experiment"][v.page])),
         Overlay::Quit=>("Confirm exit",if status.recording_active || v.record_requested{"Запись активна. Остановить запись и выйти?\n[Y] Да  [N] Вернуться\n\nQueued samples will be flushed before exit.".into()}else{"Exit LEMON?\n[Y] Yes  [N] Return".into()}),
         Overlay::ExperimentCancel=>("Безопасная остановка","Остановить текущее задание? Уже записанный EEG и все маркеры сохранятся.\n[Y] Остановить   [N/Esc] Продолжить".into()),
         Overlay::Reset=>("Reset all settings","Reset every preference to defaults?\n[Y] Reset  [N] Return\nThis does not change experiment/DSP configuration. Save with S to persist.".into()),
@@ -2211,6 +2270,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         )
     }
@@ -2233,6 +2293,8 @@ mod tests {
                 display_name: format!("Модуль {id}"),
                 version: "0.2.0".into(),
                 api_version: 1,
+                capability: None,
+                protocol_version: None,
                 description: description.into(),
                 entrypoint: plugins::Entrypoint {
                     program: "entrypoint".into(),
@@ -2738,6 +2800,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         assert_eq!(v.page, 7);
@@ -2786,6 +2849,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         v.page = 5;
@@ -2840,6 +2904,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         for (w, h) in [(160, 42), (80, 24), (40, 10)] {
@@ -2882,6 +2947,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         for i in 0..2 {

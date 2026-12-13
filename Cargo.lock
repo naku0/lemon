@@ -836,6 +836,7 @@ dependencies = [
  "analysis",
  "directories",
  "lemon-plugin-sdk",
+ "libc",
  "serde",
  "serde_json",
 ]

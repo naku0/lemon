@@ -405,6 +405,7 @@ impl Worker {
                     }
                 }
                 Ok(Ok(SourcePoll::End)) => {
+                    self.update(|status| status.source_eof = Some(Instant::now()));
                     break;
                 }
                 Ok(Ok(SourcePoll::Pending)) => {}

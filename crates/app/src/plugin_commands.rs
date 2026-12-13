@@ -68,6 +68,14 @@ fn run_plugin(
         overwrite,
         timeout,
     } = command;
+    if platform
+        .inspect(plugin_id_or_dir)
+        .ok()
+        .and_then(|info| info.manifest)
+        .is_some_and(|manifest| manifest.schema_version == 2)
+    {
+        return Err("plugin run: live_panel requires a streaming context".into());
+    }
     let config = cli
         .config
         .clone()
@@ -104,15 +112,18 @@ fn print_plugin(info: &plugins::PluginInfo) {
     let (name, version, api) =
         info.manifest
             .as_ref()
-            .map_or((info.id.as_str(), "?", "?".into()), |manifest| {
+            .map_or((info.id.as_str(), "?", "API ?".into()), |manifest| {
                 (
                     manifest.display_name.as_str(),
                     manifest.version.as_str(),
-                    manifest.api_version.to_string(),
+                    manifest.protocol_version.map_or_else(
+                        || format!("API {}", manifest.api_version),
+                        |version| format!("IPC {version}"),
+                    ),
                 )
             });
     println!(
-        "{} ({}) v{} | API {} | {}\n  {}{}",
+        "{} ({}) v{} | {} | {}\n  {}{}",
         name,
         info.id,
         version,

@@ -1,8 +1,5 @@
 use analysis::{analyze, AnalysisBundle, AnalysisInput, AnalysisOptions};
-use app::{
-    cli::{self, Action, Cli, Environment, LogLevel},
-    Runtime,
-};
+use app::cli::{self, Action, Cli, Environment, LogLevel};
 use clap::Parser;
 use core_types::Result;
 use report::{render_notebook, ExecutionMode, ReportOptions};
@@ -23,6 +20,7 @@ mod experiment_controller;
 mod interactive;
 mod logging;
 mod plugin_commands;
+mod replay_cartridge;
 mod report_support;
 
 use logging::Logger;
@@ -478,7 +476,18 @@ fn run() -> Result<()> {
         return Err("Каталог записей не существует; создайте его или включите Storage / Auto create directory".into());
     }
     let source = source::open(&config.source)?;
-    let mut runtime = Runtime::start(config.clone(), source, cli.record)?;
+    let registry = if cli.headless {
+        PathBuf::new()
+    } else {
+        plugins::default_registry_path().map_err(|error| error.to_string())?
+    };
+    let (mut runtime, mut cartridge) = replay_cartridge::start_runtime(
+        &config,
+        source,
+        cli.record,
+        !cli.headless,
+        registry.clone(),
+    )?;
     let (experiment_ui, experiment_worker) = if let Some(request) = experiment_request {
         let (ui, worker) = experiment_controller::start(
             request,
@@ -616,8 +625,7 @@ fn run() -> Result<()> {
                     data_directory_locked: cli.data_dir.is_some() || environment.data_dir.is_some(),
                     experiment_directory: resolved.experiment_directory,
                     experiment_session_name: resolved.experiment_session_name,
-                    plugin_registry_path: plugins::default_registry_path()
-                        .map_err(|e| e.to_string())?,
+                    plugin_registry_path: registry,
                     experiment: experiment_ui,
                     presentation: cli::terminal_presentation(&cli)
                         .unwrap_or(TerminalPresentation::Alternate),
@@ -625,6 +633,7 @@ fn run() -> Result<()> {
                     sample_rate_source: resolved.sample_rate_source,
                     sample_rate_base_hz: resolved.sample_rate_base_hz,
                     return_to_home: false,
+                    replay_panel: cartridge.as_mut().and_then(|cartridge| cartridge.ui.take()),
                 },
             ) {
                 Ok(updated) => {
@@ -661,6 +670,7 @@ fn run() -> Result<()> {
         })
         .transpose()?
         .transpose()?;
+    drop(cartridge);
     let final_status = runtime.shutdown();
     log_stop.store(true, Ordering::Relaxed);
     let mut logger = logging.join().map_err(|_| "Logger thread failed")?;

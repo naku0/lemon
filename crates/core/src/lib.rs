@@ -171,22 +171,26 @@ impl<T> RingBuffer<T> {
     }
 }
 struct Subscriber<T> {
-    sender: SyncSender<Arc<T>>,
+    sender: SyncSender<(Arc<T>, u64)>,
     dropped: Arc<AtomicU64>,
 }
 pub struct Subscription<T> {
-    receiver: Receiver<Arc<T>>,
+    receiver: Receiver<(Arc<T>, u64)>,
     dropped: Arc<AtomicU64>,
 }
 impl<T> Subscription<T> {
     pub fn recv(&self) -> std::result::Result<Arc<T>, mpsc::RecvError> {
-        self.receiver.recv()
+        self.receiver.recv().map(|(value, _)| value)
     }
     pub fn try_recv(&self) -> std::result::Result<Arc<T>, mpsc::TryRecvError> {
-        self.receiver.try_recv()
+        self.try_recv_with_drops().map(|(value, _)| value)
     }
-    pub fn try_iter(&self) -> mpsc::TryIter<'_, Arc<T>> {
-        self.receiver.try_iter()
+    pub fn try_iter(&self) -> impl Iterator<Item = Arc<T>> + '_ {
+        self.receiver.try_iter().map(|(value, _)| value)
+    }
+    /// The drop count at publication, excluding losses after this queued item.
+    pub fn try_recv_with_drops(&self) -> std::result::Result<(Arc<T>, u64), mpsc::TryRecvError> {
+        self.receiver.try_recv()
     }
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
@@ -219,15 +223,19 @@ impl<T> Broadcast<T> {
     }
     pub fn publish(&mut self, value: T) {
         let value = Arc::new(value);
-        self.subscribers
-            .retain(|s| match s.sender.try_send(value.clone()) {
+        self.subscribers.retain(|s| {
+            match s
+                .sender
+                .try_send((value.clone(), s.dropped.load(Ordering::Relaxed)))
+            {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     s.dropped.fetch_add(1, Ordering::Relaxed);
                     true
                 }
                 Err(TrySendError::Disconnected(_)) => false,
-            });
+            }
+        });
     }
 }
 
@@ -677,6 +685,7 @@ pub struct RuntimeStatus {
     pub now_ns: u64,
     pub events: RingBuffer<Event>,
     pub finished: bool,
+    pub source_eof: Option<std::time::Instant>,
     pub fatal_error: Option<String>,
     pub consumer_blocks: u64,
     pub consumer_dropped: u64,
@@ -699,6 +708,7 @@ impl Default for RuntimeStatus {
             now_ns: 0,
             events: RingBuffer::new(30),
             finished: false,
+            source_eof: None,
             fatal_error: None,
             consumer_blocks: 0,
             consumer_dropped: 0,

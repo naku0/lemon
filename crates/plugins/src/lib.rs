@@ -1,4 +1,6 @@
 //! Local registry, validation and out-of-process execution for LEMON plugins.
+pub mod live;
+
 use lemon_plugin_sdk::{Artifact, PluginResult, PluginStatus, RESULT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,9 +67,18 @@ pub struct PluginManifest {
     pub id: String,
     pub display_name: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub api_version: u32,
     pub description: String,
     pub entrypoint: Entrypoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<live::Capability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -266,6 +277,11 @@ impl Platform {
         let manifest = info
             .manifest
             .ok_or_else(|| PlatformError::Manifest("manifest unavailable".into()))?;
+        if manifest.schema_version == 2 {
+            return Err(PlatformError::Execution(
+                "live_panel requires a streaming context".into(),
+            ));
+        }
         let input = fs::canonicalize(&options.input)
             .map_err(|e| PlatformError::Bundle(format!("{}: {e}", options.input.display())))?;
         let bundle = lemon_plugin_sdk::Bundle::open(&input)
@@ -413,17 +429,26 @@ pub fn validate_plugin_directory(directory: &Path) -> Result<PluginManifest> {
     Ok(manifest)
 }
 fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
-    if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
-        return Err(PlatformError::Manifest(format!(
-            "unsupported schema_version {}; expected {MANIFEST_SCHEMA_VERSION}",
-            manifest.schema_version
-        )));
-    }
-    if manifest.api_version != PLUGIN_API_VERSION {
-        return Err(PlatformError::Manifest(format!(
-            "incompatible api_version {}; LEMON supports {PLUGIN_API_VERSION}",
-            manifest.api_version
-        )));
+    match manifest.schema_version {
+        MANIFEST_SCHEMA_VERSION => {
+            if manifest.api_version != PLUGIN_API_VERSION {
+                return Err(PlatformError::Manifest(format!(
+                    "incompatible api_version {}; LEMON supports {PLUGIN_API_VERSION}",
+                    manifest.api_version
+                )));
+            }
+            if manifest.capability.is_some() || manifest.protocol_version.is_some() {
+                return Err(PlatformError::Manifest(
+                    "live fields require schema_version 2".into(),
+                ));
+            }
+        }
+        2 => live::validate_manifest(manifest)?,
+        version => {
+            return Err(PlatformError::Manifest(format!(
+                "unsupported schema_version {version}; expected 1 or 2"
+            )))
+        }
     }
     validate_id(&manifest.id).map_err(PlatformError::Manifest)?;
     if manifest.display_name.trim().is_empty() || manifest.display_name.len() > 256 {
@@ -540,17 +565,15 @@ fn check_entry(entry: &RegistryEntry) -> PluginInfo {
             reason: None,
             checked_at,
         },
-        Err(PlatformError::Manifest(reason)) if reason.contains("incompatible api_version") => {
-            PluginInfo {
-                id: entry.id.clone(),
-                path: entry.path.clone(),
-                enabled: true,
-                state: PluginState::Incompatible,
-                manifest: read_manifest_without_entrypoint(&entry.path).ok(),
-                reason: Some(reason),
-                checked_at,
-            }
-        }
+        Err(PlatformError::Manifest(reason)) if reason.starts_with("incompatible ") => PluginInfo {
+            id: entry.id.clone(),
+            path: entry.path.clone(),
+            enabled: true,
+            state: PluginState::Incompatible,
+            manifest: read_manifest_without_entrypoint(&entry.path).ok(),
+            reason: Some(reason),
+            checked_at,
+        },
         Err(e) => PluginInfo {
             id: entry.id.clone(),
             path: entry.path.clone(),

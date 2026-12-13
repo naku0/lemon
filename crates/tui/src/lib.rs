@@ -2,6 +2,8 @@
 mod experiment_library;
 mod history;
 mod render;
+mod replay_panel;
+pub use replay_panel::{ReplayPanelSnapshot, ReplayPanelState, ReplayPanelUi};
 pub mod settings;
 mod settings_ui;
 mod waveform;
@@ -46,6 +48,7 @@ pub struct UiOptions {
     /// Dashboard opened by the interactive Home returns to Home on `Esc`.
     /// Direct CLI dashboards keep their existing exit behaviour.
     pub return_to_home: bool,
+    pub replay_panel: Option<ReplayPanelUi>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +355,7 @@ enum Overlay {
     ExperimentCancel,
 }
 struct View {
+    replay_panel: Option<ReplayPanelUi>,
     page: usize,
     paused: bool,
     settings: Settings,
@@ -726,6 +730,7 @@ impl View {
             experiment: options.experiment,
             service: None,
             return_to_home,
+            replay_panel: options.replay_panel,
             dashboard_mode,
             sample_rate_source,
             sample_rate_base_hz,
@@ -1914,17 +1919,25 @@ impl View {
             }
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => return self.request_quit(status),
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
+            KeyCode::Char('6') if self.replay_panel.is_some() => self.page = 5,
+            KeyCode::Char('k' | 'K') if self.page == 5 && self.replay_panel.is_some() => {
+                if let Some(panel) = &self.replay_panel {
+                    let _ = panel.toggle.try_send(());
+                }
+            }
             KeyCode::Tab => {
                 self.page = match (self.page, self.experiment.is_some()) {
                     (0..=3, _) => self.page + 1,
                     (4, true) => 7,
+                    (4, false) if self.replay_panel.is_some() => 5,
                     _ => 0,
                 }
             }
             KeyCode::BackTab => {
                 self.page = match (self.page, self.experiment.is_some()) {
                     (1..=4, _) => self.page - 1,
-                    (7, _) => 4,
+                    (5 | 7, _) => 4,
+                    (0, _) if self.replay_panel.is_some() => 5,
                     (_, true) => 7,
                     _ => 4,
                 }
@@ -2402,6 +2415,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         let state = view.guided.as_mut().expect("guided state");
@@ -2457,6 +2471,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         )
     }
@@ -2919,6 +2934,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         )
     }
@@ -3192,6 +3208,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         assert_eq!(v.plugins.len(), 1);
@@ -3259,6 +3276,7 @@ mod tests {
                 sample_rate_source: "значение по умолчанию".into(),
                 sample_rate_base_hz: 250.0,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         view.plugin_selection = 1;
