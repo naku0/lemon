@@ -1,5 +1,7 @@
 //! Application orchestration. Acquisition, DSP/storage, test consumer and TUI are independent.
 pub mod cli;
+pub mod replay_windows;
+pub mod session_windows;
 use core_types::*;
 use processing::Processor;
 use source::{SignalSource, SourcePoll};
@@ -405,6 +407,7 @@ impl Worker {
                     }
                 }
                 Ok(Ok(SourcePoll::End)) => {
+                    self.update(|status| status.source_eof = Some(Instant::now()));
                     break;
                 }
                 Ok(Ok(SourcePoll::Pending)) => {}

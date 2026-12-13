@@ -1,6 +1,7 @@
 //! Stateful causal biquads and one-sided Hann-window PSD. No terminal dependencies.
 pub use core_types::WindowFunction;
 pub use spectrum::{integrate_band_power, one_sided_psd, PsdResult, PSD_ALGORITHM_VERSION};
+pub const DSP_ALGORITHM_VERSION: u32 = 3;
 mod spectrum;
 pub mod windows;
 use core_types::{

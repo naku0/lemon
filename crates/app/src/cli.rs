@@ -832,8 +832,8 @@ pub fn resolve(
             sample_rate_base_hz = metadata.config.source.sample_rate_hz;
             sample_rate_source = "метаданные воспроизводимой записи".into();
             experiment.source.units = metadata.units;
+            experiment.processing = metadata.config.processing;
             if config_path.is_none() {
-                experiment.processing = metadata.config.processing;
                 experiment.session = metadata.config.session;
             }
             if let Some(speed) = speed {

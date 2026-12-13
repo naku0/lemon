@@ -183,6 +183,7 @@ pub fn run(
                 sample_rate_source: sample_rate_source.clone(),
                 sample_rate_base_hz,
                 return_to_home: false,
+                replay_panel: None,
             },
         );
         let coordinator_result = coordinator
@@ -233,6 +234,7 @@ fn run_dashboard(
                 storage::external::prepare(input, &storage::external::Options::default(), base)?;
             let metadata = storage::read_metadata(&normalized.path)?;
             let mut replay = metadata.config;
+            replay.source.units = metadata.units;
             replay.source.mode = "replay".into();
             replay.source.replay_path = normalized.path.to_string_lossy().into_owned();
             replay.source.replay_speed = base.source.replay_speed;
@@ -260,7 +262,8 @@ fn run_dashboard(
     };
     config.session = base.session.clone();
     let source = source::open(&config.source)?;
-    let mut runtime = Runtime::start(config.clone(), source, false)?;
+    let (mut runtime, mut cartridge) =
+        crate::replay_cartridge::start_runtime(&config, source, false, true, registry.clone())?;
     let subscription = match runtime.subscription.take() {
         Some(subscription) => subscription,
         None => {
@@ -295,8 +298,10 @@ fn run_dashboard(
             sample_rate_source: dashboard_sample_rate_source,
             sample_rate_base_hz: dashboard_sample_rate_base_hz,
             return_to_home: true,
+            replay_panel: cartridge.as_mut().and_then(|cartridge| cartridge.ui.take()),
         },
     );
+    drop(cartridge);
     let shutdown = runtime.shutdown();
     drop(prepared);
     let exit = ui_result?;

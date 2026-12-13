@@ -90,6 +90,7 @@ dependencies = [
  "processing",
  "report",
  "serde_json",
+ "sha2",
  "source",
  "storage",
  "study",
@@ -836,6 +837,7 @@ dependencies = [
  "analysis",
  "directories",
  "lemon-plugin-sdk",
+ "libc",
  "serde",
  "serde_json",
 ]

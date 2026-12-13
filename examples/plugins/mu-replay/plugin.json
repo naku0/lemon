@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "id": "mu-replay",
+  "display_name": "Mu Replay",
+  "version": "0.1.0",
+  "description": "Относительная мощность Mu или Alpha/Mu при воспроизведении.",
+  "protocol_version": 1,
+  "capability": {"kind": "live_panel", "inputs": ["features"]},
+  "entrypoint": {"program": "mu_panel.py"}
+}
