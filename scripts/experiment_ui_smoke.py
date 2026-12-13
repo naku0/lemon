@@ -96,7 +96,8 @@ def main():
             send(b"\r")  # Main screen: conduct a new session.
             send(b"\r")  # Add the first task.
             send(b"\r")  # Add the same short task a second time.
-            send(b"\x1b[C", 0.8)  # Continue to saving.
+            send(b"\t", 0.3)  # Focus the session program.
+            send(b"\r", 0.8)  # Continue to saving.
             send(b"\r", 4.0)  # Verify output, then observe preflight.
             send(b"\r", 0.8)  # Accept readiness; recording opens.
             send(b"\r", 1.8)  # Start the first task.
