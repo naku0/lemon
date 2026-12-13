@@ -11,7 +11,7 @@ use crossterm::{
     cursor,
     event::{self, Event as TerminalEvent, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 pub use experiment_library::Selection;
 use history::BandHistory;
@@ -329,6 +329,9 @@ fn restore(plan: TerminalPlan) {
     }
     if plan.hide_cursor {
         let _ = execute!(io::stdout(), cursor::Show);
+    }
+    if !plan.alternate_screen {
+        let _ = execute!(io::stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0));
     }
     let _ = execute!(io::stdout(), crossterm::style::ResetColor);
 }
