@@ -43,7 +43,7 @@ impl Drop for Slot {
     }
 }
 
-fn new_run_id() -> io::Result<String> {
+pub(crate) fn new_run_id() -> io::Result<String> {
     let mut bytes = [0; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     bytes[6] = (bytes[6] & 15) | 64;
@@ -765,7 +765,7 @@ fn exchange(
     }
 }
 
-fn observe_exit(child: &Child) -> std::result::Result<Option<(bool, i32)>, String> {
+pub(crate) fn observe_exit(child: &Child) -> std::result::Result<Option<(bool, i32)>, String> {
     // Keep the leader unreaped so its PID cannot be reused before the group is signaled.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let result = unsafe {
@@ -806,7 +806,7 @@ fn read(pipe: &mut impl Read, buffer: &mut [u8]) -> std::result::Result<Option<u
     }
 }
 
-fn reap(child: &mut Child) -> std::result::Result<(), String> {
+pub(crate) fn reap(child: &mut Child) -> std::result::Result<(), String> {
     // process_group(0) makes the child's PID the group ID, including ordinary descendants.
     let result = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     if result == -1 {

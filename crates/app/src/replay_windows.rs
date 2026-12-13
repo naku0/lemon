@@ -5,11 +5,14 @@ use plugins::live::{
 };
 use std::collections::BTreeMap;
 
-pub(super) fn input(
+pub fn input(
     config: &Config,
     request: WindowRequest,
     recorded: &[String],
 ) -> Result<WindowInput, String> {
+    if !request.valid() {
+        return Err("Некорректный запрос каналов или представлений".into());
+    }
     for id in &request.channel_ids {
         if !recorded.contains(id) {
             return Err(format!("В записи нет канала {id}"));
@@ -50,7 +53,7 @@ struct Channel {
     anchor: Option<(u64, u64)>,
 }
 
-pub(super) struct Windows {
+pub struct Windows {
     input: WindowInput,
     origin: u64,
     period: f64,
@@ -58,10 +61,11 @@ pub(super) struct Windows {
     next: u64,
     through: Option<u64>,
     drops: u64,
+    retain_empty: bool,
 }
 
 impl Windows {
-    pub(super) fn new(input: WindowInput, origin: u64) -> Self {
+    pub fn new(input: WindowInput, origin: u64) -> Self {
         Self {
             origin,
             period: 1e9 / input.sample_rate_hz,
@@ -72,10 +76,18 @@ impl Windows {
             next: 0,
             through: None,
             drops: 0,
+            retain_empty: false,
         }
     }
 
-    pub(super) fn push(
+    /// Full-session analysis records every candidate, even across a long gap.
+    pub fn new_complete(input: WindowInput, origin: u64) -> Self {
+        let mut windows = Self::new(input, origin);
+        windows.retain_empty = true;
+        windows
+    }
+
+    pub fn push(
         &mut self,
         block: &ProcessedSignalBlock,
         drops: u64,
@@ -220,11 +232,13 @@ impl Windows {
                 .saturating_sub(self.next)
                 .saturating_sub(size)
                 / hop;
-            self.next += empty * hop;
+            if !self.retain_empty {
+                self.next += empty * hop;
+            }
         }
     }
 
-    pub(super) fn finish(&mut self, mut output: impl FnMut(WindowFrame)) {
+    pub fn finish(&mut self, mut output: impl FnMut(WindowFrame)) {
         if let Some(through) = self.through {
             self.emit_full(through.saturating_add(1), &mut output);
             if self.next <= through {

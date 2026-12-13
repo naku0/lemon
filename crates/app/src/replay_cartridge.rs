@@ -34,13 +34,9 @@ impl Drop for Cartridge {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "replay_windows.rs"]
-mod replay_windows;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
-    use super::replay_windows::{self, Windows};
     use super::*;
+    use app::replay_windows::{self, Windows};
     use core_types::{Broadcast, ProcessedSignalBlock, Subscription};
     use plugins::live::{
         Discontinuity, Features, LiveRun, Metric, Status, WindowFrame, WINDOW_PROTOCOL_VERSION,

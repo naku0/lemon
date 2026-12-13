@@ -1,5 +1,7 @@
 //! Local registry, validation and out-of-process execution for LEMON plugins.
 pub mod live;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod session;
 
 use lemon_plugin_sdk::{Artifact, PluginResult, PluginStatus, RESULT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};

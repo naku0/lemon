@@ -24,6 +24,7 @@ experiment.workspace = true
 study.workspace = true
 tui.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 ctrlc.workspace = true
 clap.workspace = true
 directories.workspace = true

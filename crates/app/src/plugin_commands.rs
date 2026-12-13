@@ -68,11 +68,19 @@ fn run_plugin(
         overwrite,
         timeout,
     } = command;
-    if platform
+    let info = platform
         .inspect(plugin_id_or_dir)
-        .ok()
-        .and_then(|info| info.manifest)
-        .is_some_and(|manifest| manifest.schema_version == 2)
+        .map_err(|error| error.to_string())?;
+    let session_analysis = info
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.capability.as_ref())
+        .is_some_and(|capability| capability.kind == "session_analysis");
+    if !session_analysis
+        && info
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.schema_version == 2)
     {
         return Err("plugin run: live_panel requires a streaming context".into());
     }
@@ -80,16 +88,24 @@ fn run_plugin(
         .config
         .clone()
         .ok_or("plugin run: --config CONFIG_JSON is required")?;
-    let report = platform
-        .run(&plugins::RunOptions {
-            plugin: plugin_id_or_dir.clone(),
-            input: input.clone(),
-            config,
-            output: output.clone(),
-            overwrite: *overwrite,
-            timeout: Duration::from_secs(*timeout),
-        })
-        .map_err(|e| e.to_string())?;
+    let options = plugins::RunOptions {
+        plugin: plugin_id_or_dir.clone(),
+        input: input.clone(),
+        config,
+        output: output.clone(),
+        overwrite: *overwrite,
+        timeout: Duration::from_secs(*timeout),
+    };
+    let report = if session_analysis {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            app::session_windows::run(&options, info)?
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err("session_analysis доступен на macOS и Linux".into());
+    } else {
+        platform.run(&options).map_err(|error| error.to_string())?
+    };
     println!(
         "Plugin {} {}: {}",
         report.manifest.id, report.manifest.version, report.result.status

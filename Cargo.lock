@@ -90,6 +90,7 @@ dependencies = [
  "processing",
  "report",
  "serde_json",
+ "sha2",
  "source",
  "storage",
  "study",

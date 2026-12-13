@@ -76,3 +76,17 @@ python3 scripts/replay_cartridge_smoke.py
 | Raw + Filtered | 49 220 | 10,7 мс | 11,9 мс |
 
 Это отдельные замеры отладочной сборки для тестового набора чисел. Размер зависит от представления значений, задержка зависит от нагрузки и работы модуля.
+
+## Постанализ записи
+
+Для сценария B2 модуль объявляет `capability.kind = "session_analysis"` и `capability.session_windows.format = "session_windows_v1"` в manifest v2. В `session_windows` задаются `channel_ids`, `streams` и при необходимости `sample_rate_hz`, `markers_required` и модель `model: {id, version}`. Параметры DSP, единицы, размер и шаг окна берутся из записи.
+
+```bash
+target/debug/lemon plugins add examples/plugins/window-summary
+target/debug/lemon run plugin window-summary --input /path/to/recording \
+  --config examples/plugins/window-summary/config.json --output window-report
+```
+
+Эталонный картридж использует Python 3 и запрашивает `A0` и `A2`. Он читает все кандидаты окна из `windows.ndjson` и сверяет число кандидатов с `manifest.json`. ID прогона включён в каждую строку, поэтому SHA-256 файла может отличаться между прогонами при одинаковых данных окон. Сводка сохраняется в `summary.json`.
+
+LEMON сравнивает хеши записи, входных файлов и зафиксированной конфигурации после выхода процесса. При успехе он проверяет `plugin-result.json` и пути артефактов, добавляет `run-manifest.json` и атомарно публикует новый каталог. Для следующего запуска нужно другое имя `--output`.

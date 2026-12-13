@@ -22,7 +22,7 @@ pub struct WindowRequest {
 }
 
 impl WindowRequest {
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         (1..=2).contains(&self.streams.len())
             && (1..=2).contains(&self.channel_ids.len())
             && self.streams.iter().collect::<HashSet<_>>().len() == self.streams.len()
@@ -90,12 +90,33 @@ pub enum Input {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SessionInput {
+    pub format: String,
+    #[serde(flatten)]
+    pub window: WindowRequest,
+    #[serde(default)]
+    pub markers_required: bool,
+    pub sample_rate_hz: Option<f64>,
+    pub model: Option<SessionModel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionModel {
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Capability {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<Input>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_windows: Option<SessionInput>,
 }
 
 pub(crate) fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
@@ -104,6 +125,25 @@ pub(crate) fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
         .capability
         .as_ref()
         .ok_or_else(|| bad("schema_version 2 requires a capability".into()))?;
+    if capability.kind == "session_analysis" {
+        if manifest.api_version == 0
+            && manifest.protocol_version.is_none()
+            && capability.inputs.is_empty()
+            && capability.window.is_none()
+            && capability.session_windows.as_ref().is_some_and(|input| {
+                input.format == "session_windows_v1"
+                    && input.window.valid()
+                    && input
+                        .sample_rate_hz
+                        .is_none_or(|rate| rate.is_finite() && rate > 0.)
+            })
+        {
+            return Ok(());
+        }
+        return Err(bad(
+            "session_analysis requires valid session_windows_v1 input".into(),
+        ));
+    }
     if capability.kind != "live_panel" {
         return Err(bad(format!(
             "incompatible capability {:?}",
@@ -124,7 +164,7 @@ pub(crate) fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
             )))
         }
     };
-    if manifest.api_version != 0 || !valid {
+    if manifest.api_version != 0 || !valid || capability.session_windows.is_some() {
         return Err(bad(
             "live_panel has invalid input requirements for the requested IPC version".into(),
         ));
@@ -165,6 +205,6 @@ fn valid_text(value: &str, max: usize) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "live_process.rs"]
-mod process;
+pub(crate) mod process;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use process::{LiveRun, Status};

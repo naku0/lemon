@@ -36,5 +36,6 @@ jobs:
       - run: python3 scripts/smoke.py
       - run: python3 scripts/replay_cartridge_smoke.py
       - run: python3 scripts/replay_windows_smoke.py
+      - run: python3 scripts/session_analysis_smoke.py
       - run: python3 scripts/experiment_ui_smoke.py
       - run: python3 scripts/report_smoke.py
